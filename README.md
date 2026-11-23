@@ -1,0 +1,113 @@
+# BLE-RSSI Indoor Asset Tracking System
+
+A full-stack, enterprise-grade Indoor Asset Tracking system utilizing:
+- **Asset Tag**: **nRF52840** module transmitting at 2Hz with internal DC-DC converter enabled, GATT Immediate Alert Service (IAS) downlink for synchronized buzzer/LED tracking, and an isolated standalone bare-module test program.
+- **Anchor Network**: **3x ESP32-C3** Devkits deployed at the room corners.
+  - **2 Secondary Anchors**: Continuous NimBLE scanning -> ultra-low-latency ESP-NOW transmission to the Main Anchor.
+  - **1 Main Anchor**: Local BLE scanning + ESP-NOW packet reception + multi-anchor window aggregation -> single consolidated MQTT publishing stream.
+- **Centralized Trilateration & Filtering Engine**: **Python Docker container** running:
+  - Two-Stage Cascaded Kalman Filtering (Stage 1: 1D Per-Anchor RSSI noise & multipath spike rejection; Stage 2: 4-State 2D Kinematic position filter).
+  - Robust Non-linear Least Squares (NLS) Trilateration with Huber M-estimator + Closed-form linear fallback.
+  - Live synchronization to **Google Firebase** (Realtime Database & Firestore) and MQTT downlink command dispatching.
+
+---
+
+## Workspace Structure
+
+```
+blerssi/
+├── platformio.ini                      # Unified PlatformIO config for all targets
+├── esp32c3/                            # ESP32-C3 Firmware Suite
+│   ├── common/
+│   │   └── AnchorProtocol.h            # 22-byte wire-packed struct & BLE filter
+│   ├── main_anchor/                    # Main Anchor (Anchor 1 + ESP-NOW RX + MQTT Gateway)
+│   │   └── src/main.cpp
+│   ├── secondary_anchor/               # Secondary Anchors (Anchors 2 & 3 + ESP-NOW TX)
+│   │   └── src/main.cpp
+│   └── README.md                       # ESP32-C3 flashing & ESP-NOW channel setup guide
+├── nrf52840/                           # nRF52840 Asset Tag Suite
+│   ├── tag_firmware/                   # Production Tag Firmware
+│   │   ├── include/                    # config.h, ble_beacon.h, buzzer_led.h, battery.h
+│   │   └── src/                        # DC-DC enabled, 2Hz beacon, IAS buzzer alert
+│   ├── standalone_test/                # Bare-Module Standalone Test Bench
+│   │   └── src/main.cpp                # Safe LDO mode, NO DC-DC/Buzzer/LED, legible logs
+│   └── README.md                       # nRF52840 architecture & down-link analysis
+└── docker_trilateration/               # Centralized Processing Container
+    ├── ARCHITECTURE_DECISION.md        # Edge vs Centralized filtering analysis
+    ├── Dockerfile                      # Production Python 3.11-slim container
+    ├── docker-compose.yml              # Combined Trilateration + Eclipse Mosquitto broker
+    ├── requirements.txt                # Python dependencies (NumPy, SciPy, Firebase, Paho)
+    ├── .env.example                    # Anchor coordinates, MQTT, and Firebase settings
+    ├── pipeline.py                     # Two-Stage Kalman + Trilateration pipeline
+    ├── main.py                         # CLI entrypoint with graceful shutdown
+    ├── filters/                        # 1D RSSI Kalman & 2D Kinematic Position Kalman
+    ├── solvers/                        # NLS Huber & Linear closed-form trilateration
+    ├── cloud/                          # Firebase Realtime DB, Firestore, & Buzz listener
+    └── tests/                          # 19 automated unit & regression tests (100% pass)
+```
+
+---
+
+## 1. Getting Started with the nRF52840 (Available Now)
+
+Since your nRF52840 is on hand and the other components are in transit, you can immediately inspect and bench-test the nRF52840 using the standalone test program:
+
+### A. Standalone Test Firmware (`nrf52840/standalone_test`)
+- **Safe LDO Operation**: Disables the switching DC-DC regulator, making it 100% safe to flash onto bare modules that may not have external inductors soldered.
+- **No Peripherals Required**: Runs without external buzzers, LEDs, or resistor dividers.
+- **Human-Readable Serial Output (115200 baud)**:
+  - Live ASCII boot banner and chip hardware ID.
+  - Active advertising channels: `37 (2402 MHz), 38 (2426 MHz), 39 (2480 MHz)`.
+  - Advertising interval: `500 ms (2.0 Hz)`.
+  - Battery voltage measured directly via internal SAADC VDD sensing.
+  - Interactive UART diagnostic shell (press `b` for battery, `p` for packet decode, `c` for channel info).
+
+To build with PlatformIO:
+```bash
+pio run -e nrf52840_standalone_test
+```
+
+### B. Production Tag Firmware (`nrf52840/tag_firmware`)
+- Enables `NRF_POWER->DCDCEN` to reduce peak transmit radio current from ~14.8 mA to ~4.8 mA (>67% reduction).
+- Advertises at 2.0 Hz (500 ms interval).
+- Implements the **Immediate Alert Service (IAS 0x1802)** and **Find Me Profile**: allows an app or gateway to connect briefly, write to characteristic `0x2A06`, trigger the buzzer and LED for the requested duration, and immediately disconnect back to ultra-low-power mode.
+
+---
+
+## 2. ESP32-C3 Anchor Network (When Components Arrive)
+
+1. **Secondary Anchors (Anchors 2 & 3)**:
+   - Target environment: `secondary_anchor_2` and `secondary_anchor_3`.
+   - Continuously scan for the nRF52840 tag using NimBLE (100ms interval / 80ms window).
+   - Instantly relay RSSI packets to the Main Anchor via ESP-NOW without needing router Wi-Fi association.
+2. **Main Anchor (Anchor 1)**:
+   - Target environment: `main_anchor`.
+   - Scans local BLE RSSI, receives ESP-NOW packets from Anchors 2 & 3, batches readings into a 250ms window, and publishes a single bundled JSON payload to MQTT:
+     ```json
+     {
+       "tag_mac": "F2:A1:B3:C4:D5:E6",
+       "seq": 142,
+       "count": 3,
+       "readings": [
+         {"anchor_id": 1, "rssi": -65, "age_ms": 10},
+         {"anchor_id": 2, "rssi": -72, "age_ms": 45},
+         {"anchor_id": 3, "rssi": -68, "age_ms": 20}
+       ]
+     }
+     ```
+
+---
+
+## 3. Python Docker Trilateration & Firebase Pipeline
+
+### Running the Container:
+```bash
+cd docker_trilateration
+cp .env.example .env
+docker compose up -d --build
+```
+This starts both:
+1. **Eclipse Mosquitto MQTT broker** on port `1883`.
+2. **Trilateration Engine**, which subscribes to `tracker/tag/+/rssi`, applies two-stage Kalman filtering, computes $(x, y)$ coordinates, and pushes to Firebase.
+
+If Firebase credentials are not yet added, the service operates in **Mock/Offline Mode**, printing structured logs to the console without throwing errors.

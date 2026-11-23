@@ -1,0 +1,27 @@
+rules_version = '2';
+
+// The pipeline writes positions (tags/*) with the Admin SDK, which bypasses
+// these rules. Clients (the companion app) may read positions and exchange
+// commands. Firestore is optional: the pipeline also mirrors positions there.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /tags/{tagId} {
+      allow read: if true;
+      allow write: if false;
+
+      match /history/{entry} {
+        allow read: if true;
+        allow write: if false;
+      }
+    }
+
+    match /commands/{document=**} {
+      allow read, write: if true;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

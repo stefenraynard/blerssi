@@ -1,0 +1,16 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "tags": {
+      ".read": true,
+      ".write": false
+    },
+
+    "commands": {
+      ".read": true,
+      ".write": true
+    }
+  }
+}

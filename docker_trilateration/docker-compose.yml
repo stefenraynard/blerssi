@@ -1,0 +1,81 @@
+version: '3.8'
+
+services:
+  # -------------------------------------------------------------------------
+  # Eclipse Mosquitto MQTT Broker
+  # -------------------------------------------------------------------------
+  mqtt-broker:
+    image: eclipse-mosquitto:2.0
+    container_name: asset-mqtt-broker
+    restart: unless-stopped
+    ports:
+      - "1883:1883"   # Standard MQTT port for ESP32 nodes
+      - "9001:9001"   # WebSocket port for UI/web debuggers
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - ./mosquitto/mqtt_passwd:/mosquitto/config/mqtt_passwd
+      - mosquitto-data:/mosquitto/data
+      - mosquitto-logs:/mosquitto/log
+    networks:
+      - asset-net
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 nc -z localhost 1883 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # -------------------------------------------------------------------------
+  # Trilateration & Cloud Pipeline Engine
+  # -------------------------------------------------------------------------
+  trilateration-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: asset-trilateration-service
+    restart: unless-stopped
+    depends_on:
+      mqtt-broker:
+        condition: service_healthy
+    networks:
+      - asset-net
+    environment:
+      - SERVICE_NAME=trilateration-service
+      - DEBUG=true
+      - MQTT_BROKER_HOST=mqtt-broker
+      - MQTT_BROKER_PORT=1883
+      - MQTT_CLIENT_ID=docker-trilateration-engine
+      - MQTT_USERNAME=${MQTT_USERNAME:-tracker}
+      - MQTT_PASSWORD=${MQTT_PASSWORD}
+      - AGGREGATION_WINDOW_SEC=3.5
+      - AGGREGATION_MIN_ANCHORS=2
+      - RSSI_KALMAN_Q=0.15
+      - RSSI_KALMAN_R=4.0
+      - RSSI_OUTLIER_THRESHOLD_SIGMA=3.0
+      - POS_KALMAN_Q_ACCEL=0.25
+      - POS_KALMAN_R_BASE=1.0
+      - POS_KALMAN_MAX_VELOCITY=4.0
+      - TRILATERATION_SOLVER=least_squares_huber
+      - TRILATERATION_HUBER_DELTA=1.2
+      # Firebase credentials come from the environment, not a bind mount.
+      # Bind-mounting a single file on Windows Docker Desktop can silently
+      # materialise as a directory and force mock mode.
+      - FIREBASE_CREDENTIALS_PATH=/app/serviceAccountKey.json
+      - FIREBASE_CREDENTIALS_B64=${FIREBASE_CREDENTIALS_B64:-}
+      - FIREBASE_CREDENTIALS_JSON=${FIREBASE_CREDENTIALS_JSON:-}
+      - FIREBASE_DATABASE_URL=${FIREBASE_DATABASE_URL:-https://blerssi-default-rtdb.asia-southeast1.firebasedatabase.app/}
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-blerssi}
+      - FIREBASE_MOCK_MODE=${FIREBASE_MOCK_MODE:-false}
+      - FIREBASE_ALLOW_MOCK_FALLBACK=${FIREBASE_ALLOW_MOCK_FALLBACK:-false}
+      # Anchor Geometry Definition (x, y in meters; ref_rssi_1m in dBm; path_loss_n exponent)
+      # Current physical layout: 2 anchors only, 2 m apart on a straight line, tag
+      # placed 1 m from each of them. ref_rssi_1m values come from
+      # `python -m docker_trilateration.tools.rssi_calibrate --distance ...`.
+      - ANCHORS_JSON=[{"anchor_id":"anchor_1","x":0.0,"y":0.0,"ref_rssi_1m":-73.0,"path_loss_n":2.5},{"anchor_id":"anchor_2","x":2.0,"y":0.0,"ref_rssi_1m":-81.0,"path_loss_n":2.5}]
+
+volumes:
+  mosquitto-data:
+  mosquitto-logs:
+
+networks:
+  asset-net:
+    driver: bridge

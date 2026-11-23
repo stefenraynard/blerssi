@@ -1,0 +1,6 @@
+.env
+serviceAccountKey.json
+firebase-sa*.json
+__pycache__/
+*.pyc
+.pytest_cache/
