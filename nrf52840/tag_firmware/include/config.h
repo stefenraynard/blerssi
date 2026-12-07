@@ -51,10 +51,14 @@
 }
 
 // Major: Asset Site / Zone ID (0x0001 = Zone 1)
+#ifndef BEACON_MAJOR
 #define BEACON_MAJOR                  0x0001
+#endif
 
 // Minor: Unique Tag Identifier (0x002A = Tag #42)
+#ifndef BEACON_MINOR
 #define BEACON_MINOR                  0x002A
+#endif
 
 // Calibrated RSSI measured at 1 meter distance (-59 dBm typical for 0 dBm TX)
 #define BEACON_TX_POWER_1M            -59

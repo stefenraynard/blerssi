@@ -39,6 +39,29 @@ class TestAggregatorAndPipeline(unittest.TestCase):
         self.assertAlmostEqual(batch.readings["anchor_2"], -65.0)
         self.assertAlmostEqual(batch.readings["anchor_3"], -70.0)
 
+    def test_fix_uses_only_fresh_readings_for_the_same_tag(self):
+        agg = SlidingWindowAggregator(window_sec=4.0, min_anchors=3)
+        self.assertIsNone(agg.add_reading("tag_A", "anchor_1", -60, 1000))
+        self.assertIsNone(agg.add_reading("tag_A", "anchor_2", -65, 1000))
+        self.assertIsNone(agg.add_reading("tag_B", "anchor_3", -75, 1001))
+        self.assertIsNone(agg.add_reading("tag_A", "anchor_3", -70, 1005))
+        self.assertIsNone(agg.add_reading("tag_A", "anchor_1", -61, 1006))
+        batch = agg.add_reading("tag_A", "anchor_2", -66, 1006)
+        self.assertEqual(batch.readings, {"anchor_1": -61, "anchor_2": -66, "anchor_3": -70})
+        self.assertIsNone(agg.add_reading("tag_A", "anchor_1", -62, 1007))
+
+    def test_gateway_age_is_applied_and_expired_samples_are_rejected(self):
+        agg = SlidingWindowAggregator(window_sec=4.0)
+        consumer = MqttTagConsumer(aggregator=agg)
+        before = time.time()
+        readings = consumer.parse_payload("tracker/tag/ibeacon-0001-002A/rssi", b"""
+            {"anchors":[{"id":1,"rssi":-60,"age_ms":1000},
+                        {"id":2,"rssi":-65,"age_ms":4100}]}
+        """)
+        self.assertEqual([m.anchor_id for m in readings], ["anchor_1"])
+        self.assertGreaterEqual(readings[0].timestamp, before - 1)
+        self.assertLessEqual(readings[0].timestamp, time.time() - 1)
+
     def test_mqtt_consumer_payload_parsing(self):
         """Verify MqttTagConsumer correctly parses standard and custom JSON message formats."""
         consumer = MqttTagConsumer()

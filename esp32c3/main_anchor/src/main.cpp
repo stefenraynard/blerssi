@@ -18,7 +18,12 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
+#include <mutex>
 #include "AnchorProtocol.h"
+
+#if __has_include("local_config.h")
+#include "local_config.h"
+#endif
 
 // =============================================================================
 // FIRMWARE & NETWORK CONFIGURATION
@@ -28,20 +33,19 @@
 
 // Wi-Fi Access Point Credentials
 #ifndef CONFIG_WIFI_SSID
-#define CONFIG_WIFI_SSID            "WIFI 2"
+#define CONFIG_WIFI_SSID            ""
 #endif
 
 #ifndef CONFIG_WIFI_PASSWORD
-#define CONFIG_WIFI_PASSWORD        "buatapa.88"
+#define CONFIG_WIFI_PASSWORD        ""
 #endif
 
 // MQTT Broker Credentials & Server
 // This must be the LAN address of the PC running the Docker stack
 // (`docker compose` publishes mosquitto on 0.0.0.0:1883).
-// Override at build time without editing this file:
-//   pio run -e main_anchor -D CONFIG_MQTT_BROKER='"192.168.18.39"'
+// Set the LAN address in the ignored local_config.h.
 #ifndef CONFIG_MQTT_BROKER
-#define CONFIG_MQTT_BROKER          "192.168.18.39"
+#define CONFIG_MQTT_BROKER          "192.0.2.1"
 #endif
 
 #ifndef CONFIG_MQTT_PORT
@@ -49,11 +53,11 @@
 #endif
 
 #ifndef CONFIG_MQTT_USER
-#define CONFIG_MQTT_USER            "tracker"
+#define CONFIG_MQTT_USER            ""
 #endif
 
 #ifndef CONFIG_MQTT_PASS
-#define CONFIG_MQTT_PASS            "tracker123"
+#define CONFIG_MQTT_PASS            ""
 #endif
 
 #ifndef CONFIG_MQTT_CLIENT_ID
@@ -74,7 +78,7 @@
 // Timing & Aggregation Parameters
 #define AGGREGATION_INTERVAL_MS     250     // Flush aggregated report every 250ms (responsive forwarding)
 #define STALE_READING_TIMEOUT_MS    8000    // Drop/flag anchor readings older than 8 seconds (allows ~2 missed 3s beacons)
-#define WIFI_RETRY_INTERVAL_MS      5000    // Non-blocking Wi-Fi reconnect retry
+#define WIFI_RETRY_INTERVAL_MS      15000   // Allow an association and DHCP attempt to finish
 #define MQTT_RETRY_INTERVAL_MS      3000    // Non-blocking MQTT reconnect retry
 #define WATCHDOG_TIMEOUT_SEC        15      // Hardware Task Watchdog timeout
 #define QUEUE_CAPACITY              32      // Queue size for incoming RSSI packets
@@ -94,13 +98,12 @@ struct AnchorReading {
     uint32_t seq;
     uint32_t anchor_timestamp_ms;  // Timestamp reported by the anchor
     uint32_t local_received_ms;    // Local millis() when received
-    bool     has_data;
     bool     dirty;                // True if updated since last publish
 };
 
 struct AggregatorState {
-    uint8_t       tag_mac[6];
-    char          tag_mac_str[18];
+    char          tag_id[18];
+    uint32_t      last_seen_ms;
     uint32_t      aggregate_seq;
     AnchorReading anchors[MAX_ANCHORS]; // 1: Main, 2: Sec1, 3: Sec2
     uint32_t      last_flush_ms;
@@ -115,7 +118,8 @@ static NimBLEScan*        pBLEScan = nullptr;
 static NimBLEUUID*        pTargetUUID = nullptr;
 static QueueHandle_t      rssiPacketQueue = nullptr;
 
-static AggregatorState    aggregator;
+static constexpr size_t MAX_TRACKED_TAGS = 16;
+static AggregatorState aggregators[MAX_TRACKED_TAGS];
 static uint32_t           localSeqNumber = 0;
 static volatile uint32_t  lastScanActivityTime = 0;
 static uint32_t           lastWiFiRetryTime = 0;
@@ -137,8 +141,8 @@ void restartBLEScan();
 void maintainNetworkConnections();
 void processIncomingPackets();
 void checkAndFlushAggregatedData();
-void publishAggregatedJson();
-bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice);
+void publishAggregatedJson(AggregatorState& aggregator);
+bool isTargetDevice(const NimBLEAdvertisedDevice* advertisedDevice, uint8_t* beaconId, bool& beaconMatch);
 
 #if defined(ESP_IDF_VERSION) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0))
 void onEspNowDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len);
@@ -146,14 +150,24 @@ void onEspNowDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *data,
 void onEspNowDataRecv(const uint8_t *mac_addr, const uint8_t *data, int len);
 #endif
 
+struct LocalTagAddress {
+    char id[18];
+    NimBLEAddress address;
+    uint32_t seen_ms;
+};
+static LocalTagAddress localAddresses[MAX_TRACKED_TAGS];
+static std::mutex localAddressesMutex;
+
 // =============================================================================
 // BLE ADVERTISED DEVICE CALLBACK (ANCHOR 1 LOCAL SCAN)
 // =============================================================================
-class MainAnchorScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
-    void onResult(NimBLEAdvertisedDevice* advertisedDevice) override {
+class MainAnchorScanCallbacks : public NimBLEScanCallbacks {
+    void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
         lastScanActivityTime = millis();
 
-        if (!isTargetDevice(advertisedDevice)) {
+        uint8_t beaconId[6];
+        bool beaconMatch = false;
+        if (!isTargetDevice(advertisedDevice, beaconId, beaconMatch)) {
             return;
         }
 
@@ -169,15 +183,33 @@ class MainAnchorScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         localPacket.seq          = ++localSeqNumber;
         localPacket.timestamp_ms = millis();
 
-        std::string addrStr = advertisedDevice->getAddress().toString();
-        unsigned int b[6];
-        if (sscanf(addrStr.c_str(), "%02x:%02x:%02x:%02x:%02x:%02x",
-                   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
-            for (int i = 0; i < 6; i++) {
-                localPacket.tag_mac[i] = (uint8_t)b[i];
-            }
+        if (beaconMatch) {
+            localPacket.is_ibeacon = 1;
+            memcpy(localPacket.tag_mac, beaconId, sizeof(beaconId));
         } else {
-            memcpy(localPacket.tag_mac, TARGET_MAC_RAW, 6);
+            auto address = advertisedDevice->getAddress();
+            address.reverseByteOrder();
+            memcpy(localPacket.tag_mac, address.getVal(), sizeof(localPacket.tag_mac));
+        }
+
+        char tagId[18];
+        format_tag_id(localPacket, tagId, sizeof(tagId));
+        {
+            std::lock_guard<std::mutex> guard(localAddressesMutex);
+            auto* entry = &localAddresses[0];
+            for (auto& item : localAddresses) {
+                if (strcmp(item.id, tagId) == 0) {
+                    entry = &item;
+                    break;
+                }
+                if (!item.id[0] || (entry->id[0] &&
+                    localPacket.timestamp_ms - item.seen_ms > localPacket.timestamp_ms - entry->seen_ms)) {
+                    entry = &item;
+                }
+            }
+            strcpy(entry->id, tagId);
+            entry->address = advertisedDevice->getAddress();
+            entry->seen_ms = localPacket.timestamp_ms;
         }
 
         finalize_packet(&localPacket);
@@ -192,7 +224,7 @@ class MainAnchorScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
 // =============================================================================
 // DEVICE FILTERING LOGIC
 // =============================================================================
-bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice) {
+bool isTargetDevice(const NimBLEAdvertisedDevice* advertisedDevice, uint8_t* beaconId, bool& beaconMatch) {
     TagFilterMode_t mode = CONFIG_TAG_FILTER_MODE;
 
     bool macMatch = false;
@@ -215,16 +247,11 @@ bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice) {
     // never match it. Layout:
     //   [0..1] company ID 0x004C (little endian), [2] subtype 0x02,
     //   [3] length 0x15, [4..19] 16-byte proximity UUID.
-    static const uint8_t targetBeaconUUID[16] = CONFIG_TARGET_IBEACON_UUID;
-    bool beaconMatch = false;
-    if (advertisedDevice->haveManufacturerData()) {
-        std::string mfg = advertisedDevice->getManufacturerData();
-        if (mfg.size() >= 20) {
-            const uint8_t *p = reinterpret_cast<const uint8_t*>(mfg.data());
-            if (p[0] == 0x4C && p[1] == 0x00 && p[2] == 0x02 && p[3] == 0x15 &&
-                memcmp(p + 4, targetBeaconUUID, 16) == 0) {
-                beaconMatch = true;
-            }
+    for (uint8_t index = 0; index < advertisedDevice->getManufacturerDataCount(); ++index) {
+        const std::string data = advertisedDevice->getManufacturerData(index);
+        if (get_ibeacon_id(reinterpret_cast<const uint8_t*>(data.data()), data.size(), beaconId)) {
+            beaconMatch = true;
+            break;
         }
     }
 
@@ -260,7 +287,8 @@ void onEspNowDataRecv(const uint8_t *src_mac, const uint8_t *data, int len) {
     const EspNowRssiPacket_t *packet = (const EspNowRssiPacket_t*)data;
 
     // Verify magic identifier
-    if (packet->magic != ESPNOW_PACKET_MAGIC) {
+    if (packet->magic != ESPNOW_PACKET_MAGIC || packet->version != PROTOCOL_VERSION ||
+        (packet->anchor_id != ANCHOR_ID_SECONDARY_1 && packet->anchor_id != ANCHOR_ID_SECONDARY_2)) {
         return;
     }
 
@@ -272,13 +300,9 @@ void onEspNowDataRecv(const uint8_t *src_mac, const uint8_t *data, int len) {
 
     totalEspNowPacketsReceived++;
 
-    // Post to FreeRTOS Queue from ISR context
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    // ESP-NOW invokes this callback from the Wi-Fi task.
     if (rssiPacketQueue != nullptr) {
-        xQueueSendFromISR(rssiPacketQueue, packet, &xHigherPriorityTaskWoken);
-        if (xHigherPriorityTaskWoken == pdTRUE) {
-            portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-        }
+        xQueueSend(rssiPacketQueue, packet, 0);
     }
 }
 
@@ -323,10 +347,7 @@ void initWiFiAndEspNow() {
     Serial.println(F("[WIFI] Configuring Wi-Fi Station Mode for AP + ESP-NOW coexistence..."));
 
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-
-    // Initial non-blocking connect attempt
-    WiFi.begin(CONFIG_WIFI_SSID, CONFIG_WIFI_PASSWORD);
+    WiFi.setAutoReconnect(false);  // The connection manager schedules retries.
 
     uint8_t mac[6];
     WiFi.macAddress(mac);
@@ -337,10 +358,11 @@ void initWiFiAndEspNow() {
     Serial.println(F("       (Copy this MAC into CONFIG_MAIN_ANCHOR_MAC for Secondary Anchors)"));
     Serial.println(F("--------------------------------------------------"));
 
-    // Lock to default channel before AP associates
-    esp_wifi_set_promiscuous(true);
-    esp_wifi_set_channel(CONFIG_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
-    esp_wifi_set_promiscuous(false);
+    // Set the offline ESP-NOW channel before starting Wi-Fi association.
+    const esp_err_t channelResult = esp_wifi_set_channel(CONFIG_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    if (channelResult != ESP_OK) {
+        Serial.printf("[WIFI] Could not set initial channel: %s\n", esp_err_to_name(channelResult));
+    }
 
     // Initialize ESP-NOW on the same Wi-Fi radio interface
     if (esp_now_init() != ESP_OK) {
@@ -349,12 +371,84 @@ void initWiFiAndEspNow() {
         Serial.println(F("[ESP-NOW] Initialized successfully"));
         esp_now_register_recv_cb((esp_now_recv_cb_t)onEspNowDataRecv);
     }
+
+    lastWiFiRetryTime = millis();
+    WiFi.begin(CONFIG_WIFI_SSID, CONFIG_WIFI_PASSWORD);
 }
 
 // =============================================================================
 // MQTT INITIALIZATION
 // =============================================================================
+struct BuzzRequest {
+    char tag[18];
+    char id[24];
+    uint16_t duration_ms;
+};
+static BuzzRequest pendingBuzz;
+static char lastBuzzId[24];
+
+static void receiveBuzz(char* topic, uint8_t* payload, unsigned int length) {
+    if (strcmp(topic, "tracker/command/buzz") != 0 || pendingBuzz.id[0]) return;
+    StaticJsonDocument<256> message;
+    if (deserializeJson(message, payload, length)) return;
+    const char* id = message["request_id"] | "";
+    const char* tag = message["tag_id"] | "";
+    unsigned int duration = message["duration_ms"] | 0;
+    if (!id[0] || strlen(id) >= sizeof(pendingBuzz.id) || !tag[0] ||
+        strlen(tag) >= sizeof(pendingBuzz.tag) || strcmp(lastBuzzId, id) == 0 ||
+        duration < 1000 || duration > 15000) return;
+    strcpy(pendingBuzz.id, id);
+    strcpy(pendingBuzz.tag, tag);
+    pendingBuzz.duration_ms = duration;
+}
+
+static void processBuzz() {
+    if (!pendingBuzz.id[0]) return;
+    NimBLEAddress address;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> guard(localAddressesMutex);
+        for (const auto& item : localAddresses) {
+            if (strcmp(item.id, pendingBuzz.tag) == 0 && millis() - item.seen_ms <= 15000) {
+                address = item.address;
+                found = true;
+                break;
+            }
+        }
+    }
+
+    bool delivered = false;
+    if (found) {
+        pBLEScan->stop();
+        auto* client = NimBLEDevice::createClient();
+        if (client) {
+            client->setConnectTimeout(5000);
+            if (client->connect(address, true, false, false)) {
+                auto* service = client->getService(NimBLEUUID(uint16_t(0xFD20)));
+                auto* characteristic = service ? service->getCharacteristic(NimBLEUUID(uint16_t(0xFD21))) : nullptr;
+                if (characteristic && characteristic->canWrite()) {
+                    uint8_t bytes[] = {2, uint8_t((pendingBuzz.duration_ms + 999) / 1000), 4};
+                    delivered = characteristic->writeValue(bytes, sizeof(bytes), true);
+                }
+            }
+            NimBLEDevice::deleteClient(client);
+        }
+        restartBLEScan();
+    }
+
+    StaticJsonDocument<192> result;
+    result["request_id"] = pendingBuzz.id;
+    result["tag_id"] = pendingBuzz.tag;
+    result["status"] = delivered ? "delivered" : "failed";
+    char output[192];
+    serializeJson(result, output, sizeof(output));
+    mqttClient.publish("tracker/command/buzz/result", output);
+    strcpy(lastBuzzId, pendingBuzz.id);
+    pendingBuzz = {};
+}
+
 void initMQTT() {
+    mqttClient.setCallback(receiveBuzz);
     mqttClient.setServer(CONFIG_MQTT_BROKER, CONFIG_MQTT_PORT);
     mqttClient.setBufferSize(512); // Sufficient for aggregated JSON payload
     // Default PubSubClient socket timeout is 15s, which is >= the task
@@ -372,14 +466,18 @@ void initBLEScan() {
     Serial.println(F("[BLE] Initializing Local NimBLE Scanner for Anchor 1..."));
 
     NimBLEDevice::init("Anchor_Main");
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setPower(9);
 
     pBLEScan = NimBLEDevice::getScan();
-    pBLEScan->setAdvertisedDeviceCallbacks(new MainAnchorScanCallbacks());
+    static MainAnchorScanCallbacks scanCallbacks;
+    pBLEScan->setScanCallbacks(&scanCallbacks, true);
+    pBLEScan->setMaxResults(0);
     pBLEScan->setDuplicateFilter(false); // Capture continuous RSSI updates
-    pBLEScan->setActiveScan(BLE_ACTIVE_SCAN);
+    // The iBeacon ID is in the initial advertisement. Passive scanning and a
+    // shorter BLE window leave more radio time for incoming ESP-NOW traffic.
+    pBLEScan->setActiveScan(false);
     pBLEScan->setInterval(BLE_SCAN_INTERVAL_MS);
-    pBLEScan->setWindow(BLE_SCAN_WINDOW_MS);
+    pBLEScan->setWindow(60);
 
     lastScanActivityTime = millis();
     restartBLEScan();
@@ -389,12 +487,7 @@ void restartBLEScan() {
     if (!pBLEScan) return;
     pBLEScan->stop();
     delay(50);
-    // IMPORTANT: use the 3-argument overload. `start(0, false)` selects the
-    // blocking overload (start(duration, is_continue)) which waits forever
-    // with duration = 0 and trips the task watchdog. Passing nullptr as the
-    // completion callback starts a continuous scan without blocking.
-    pBLEScan->start(0, nullptr, false);
-    if (pBLEScan->isScanning()) {
+    if (pBLEScan->start(0)) {
         Serial.println(F("[BLE] Continuous scan active"));
         lastScanActivityTime = millis();
     } else {
@@ -409,21 +502,23 @@ void maintainNetworkConnections() {
     uint32_t now = millis();
 
     // 1. Maintain Wi-Fi Connection
+    static int lastKnownChannel = -1;
     if (WiFi.status() != WL_CONNECTED) {
+        lastKnownChannel = -1;
         if (now - lastWiFiRetryTime > WIFI_RETRY_INTERVAL_MS) {
             lastWiFiRetryTime = now;
             Serial.println(F("[WIFI] Reconnecting to Wi-Fi AP..."));
-            WiFi.disconnect();
             WiFi.begin(CONFIG_WIFI_SSID, CONFIG_WIFI_PASSWORD);
         }
     } else {
         // Log channel when first connected or changed
-        static int lastKnownChannel = -1;
         int currentChannel = WiFi.channel();
         if (currentChannel != lastKnownChannel) {
             lastKnownChannel = currentChannel;
             Serial.printf("[WIFI] Connected! IP: %s | AP Operating Channel: %d\n",
                           WiFi.localIP().toString().c_str(), currentChannel);
+            Serial.printf("[WIFI] Gateway: %s | RSSI: %ld dBm\n",
+                          WiFi.gatewayIP().toString().c_str(), static_cast<long>(WiFi.RSSI()));
             if (currentChannel != CONFIG_WIFI_CHANNEL) {
                 Serial.println(F("****************************************************************"));
                 Serial.printf("[CHANNEL NOTICE] Router AP is operating on Wi-Fi Channel %d,\n", currentChannel);
@@ -436,7 +531,6 @@ void maintainNetworkConnections() {
         // 2. Maintain MQTT Connection
         if (!mqttClient.connected()) {
             if (now - lastMqttRetryTime > MQTT_RETRY_INTERVAL_MS) {
-                lastMqttRetryTime = now;
                 Serial.printf("[MQTT] Connecting to broker %s:%d...\n", CONFIG_MQTT_BROKER, CONFIG_MQTT_PORT);
 
                 bool connected = false;
@@ -445,8 +539,10 @@ void maintainNetworkConnections() {
                 } else {
                     connected = mqttClient.connect(CONFIG_MQTT_CLIENT_ID);
                 }
+                lastMqttRetryTime = millis();
 
                 if (connected) {
+                    mqttClient.subscribe("tracker/command/buzz", 1);
                     Serial.println(F("[MQTT] Broker connection established!"));
                 } else {
                     Serial.printf("[MQTT] Connection failed, rc=%d. Will retry.\n", mqttClient.state());
@@ -471,20 +567,41 @@ void processIncomingPackets() {
             continue; // Invalid anchor ID
         }
 
-        // Update target MAC identity if first time
-        if (aggregator.tag_mac_str[0] == '\0') {
-            memcpy(aggregator.tag_mac, packet.tag_mac, 6);
-            mac_to_string(packet.tag_mac, aggregator.tag_mac_str, sizeof(aggregator.tag_mac_str));
+        char tagId[18];
+        format_tag_id(packet, tagId, sizeof(tagId));
+        AggregatorState* selected = nullptr;
+        AggregatorState* oldest = &aggregators[0];
+        for (auto& entry : aggregators) {
+            if (strcmp(entry.tag_id, tagId) == 0) {
+                selected = &entry;
+                break;
+            }
+            if (!entry.tag_id[0] || (oldest->tag_id[0] &&
+                now - entry.last_seen_ms > now - oldest->last_seen_ms)) {
+                oldest = &entry;
+            }
         }
+        if (!selected) {
+            selected = oldest;
+            *selected = {};
+            strcpy(selected->tag_id, tagId);
+        }
+        auto& aggregator = *selected;
+        auto& reading = aggregator.anchors[id];
+        // A secondary retries the exact packet when it misses the radio ACK.
+        if (id != ANCHOR_ID_MAIN && reading.seq == packet.seq &&
+            reading.anchor_timestamp_ms == packet.timestamp_ms) {
+            continue;
+        }
+        aggregator.last_seen_ms = now;
 
         // Record reading for this anchor
-        aggregator.anchors[id].rssi                = packet.rssi;
-        aggregator.anchors[id].tx_power            = packet.tx_power;
-        aggregator.anchors[id].seq                 = packet.seq;
-        aggregator.anchors[id].anchor_timestamp_ms = packet.timestamp_ms;
-        aggregator.anchors[id].local_received_ms   = now;
-        aggregator.anchors[id].has_data            = true;
-        aggregator.anchors[id].dirty               = true;
+        reading.rssi                = packet.rssi;
+        reading.tx_power            = packet.tx_power;
+        reading.seq                 = packet.seq;
+        reading.anchor_timestamp_ms = packet.timestamp_ms;
+        reading.local_received_ms   = now;
+        reading.dirty               = true;
     }
 }
 
@@ -493,44 +610,20 @@ void processIncomingPackets() {
 // =============================================================================
 void checkAndFlushAggregatedData() {
     uint32_t now = millis();
-    if (now - aggregator.last_flush_ms < AGGREGATION_INTERVAL_MS) {
-        return;
-    }
-    aggregator.last_flush_ms = now;
-
-    // Check if any anchor has fresh data or valid non-stale data
-    bool hasAnyFreshData = false;
-    for (int id = 1; id < MAX_ANCHORS; id++) {
-        if (aggregator.anchors[id].has_data) {
-            if (now - aggregator.anchors[id].local_received_ms <= STALE_READING_TIMEOUT_MS) {
-                if (aggregator.anchors[id].dirty) {
-                    hasAnyFreshData = true;
-                }
-            } else {
-                // Reading has gone stale
-                aggregator.anchors[id].has_data = false;
-            }
+    for (auto& aggregator : aggregators) {
+        if (!aggregator.tag_id[0] || now - aggregator.last_flush_ms < AGGREGATION_INTERVAL_MS) {
+            continue;
         }
+        aggregator.last_flush_ms = now;
+        publishAggregatedJson(aggregator);
     }
-
-    if (!hasAnyFreshData) {
-        return;
-    }
-
-    publishAggregatedJson();
 }
 
-void publishAggregatedJson() {
+void publishAggregatedJson(AggregatorState& aggregator) {
     uint32_t now = millis();
     aggregator.aggregate_seq++;
 
-    // Format target MAC string
-    char tagStr[18];
-    if (aggregator.tag_mac_str[0] != '\0') {
-        strncpy(tagStr, aggregator.tag_mac_str, sizeof(tagStr));
-    } else {
-        mac_to_string(TARGET_MAC_RAW, tagStr, sizeof(tagStr));
-    }
+    const char* tagStr = aggregator.tag_id;
 
     // Build structured JSON payload with ArduinoJson v6 / v7 compatibility
 #if ARDUINOJSON_VERSION_MAJOR >= 7
@@ -548,7 +641,7 @@ void publishAggregatedJson() {
 #endif
 
     for (int id = 1; id < MAX_ANCHORS; id++) {
-        if (aggregator.anchors[id].has_data) {
+        if (aggregator.anchors[id].dirty) {
             uint32_t age = now - aggregator.anchors[id].local_received_ms;
             if (age <= STALE_READING_TIMEOUT_MS) {
 #if ARDUINOJSON_VERSION_MAJOR >= 7
@@ -569,11 +662,12 @@ void publishAggregatedJson() {
                 anchorObj["rssi"]   = aggregator.anchors[id].rssi;
                 anchorObj["age_ms"] = age;
 
-                // Clear dirty flag after publication
-                aggregator.anchors[id].dirty = false;
             }
+            aggregator.anchors[id].dirty = false;
         }
     }
+
+    if (anchorsArray.size() == 0) return;
 
     char jsonBuffer[512];
     size_t len = serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
@@ -619,9 +713,6 @@ void setup() {
         Serial.printf("[CONFIG] Target Service UUID: %s\n", TARGET_SERVICE_UUID_STR);
     }
 
-    // Initialize Aggregator state
-    memset(&aggregator, 0, sizeof(aggregator));
-
     // Create FreeRTOS Queue for RSSI packets (both local BLE and remote ESP-NOW)
     rssiPacketQueue = xQueueCreate(QUEUE_CAPACITY, sizeof(EspNowRssiPacket_t));
     if (rssiPacketQueue == nullptr) {
@@ -647,6 +738,7 @@ void loop() {
 
     // 2. Maintain Non-blocking Wi-Fi & MQTT connections
     maintainNetworkConnections();
+    processBuzz();
 
     // 3. Process queued RSSI packets (from Anchor 1 local BLE & Anchor 2/3 ESP-NOW)
     processIncomingPackets();

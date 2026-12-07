@@ -10,3 +10,9 @@ serviceAccountKey.json
 docker_trilateration/.env
 secrets/
 **/firebase-sa*.json
+esp32c3/main_anchor/src/local_config.h
+docker_trilateration/mosquitto/mqtt_passwd
+
+# Python bytecode
+__pycache__/
+*.pyc

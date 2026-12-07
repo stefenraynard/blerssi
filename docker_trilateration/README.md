@@ -210,6 +210,14 @@ Enabled by `FIREBASE_MOCK_MODE=true` (or `FIREBASE_ALLOW_MOCK_FALLBACK=true` aft
 - Docker Compose $\ge 2.0$
 
 ### Quick Start
+
+Before starting a new deployment, create the local `mosquitto/mqtt_passwd` file from this directory. Use the same password in `.env` as `MQTT_PASSWORD` and in the main anchor's `local_config.h` as `CONFIG_MQTT_PASS`. Use the username `tracker` unless you also change `MQTT_USERNAME` and `CONFIG_MQTT_USER`.
+
+```sh
+docker run --rm -it -v "${PWD}/mosquitto:/mosquitto/config" eclipse-mosquitto:2.0 mosquitto_passwd -c /mosquitto/config/mqtt_passwd tracker
+```
+
+Use `-c` only to create a new password file. For an existing file, omit `-c` to update an account without overwriting other users.
 ```bash
 cd docker_trilateration
 cp .env.example .env

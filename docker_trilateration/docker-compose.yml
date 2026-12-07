@@ -46,8 +46,8 @@ services:
       - MQTT_CLIENT_ID=docker-trilateration-engine
       - MQTT_USERNAME=${MQTT_USERNAME:-tracker}
       - MQTT_PASSWORD=${MQTT_PASSWORD}
-      - AGGREGATION_WINDOW_SEC=3.5
-      - AGGREGATION_MIN_ANCHORS=2
+      - AGGREGATION_WINDOW_SEC=${AGGREGATION_WINDOW_SEC:-4.0}
+      - AGGREGATION_MIN_ANCHORS=3
       - RSSI_KALMAN_Q=0.15
       - RSSI_KALMAN_R=4.0
       - RSSI_OUTLIER_THRESHOLD_SIGMA=3.0
@@ -66,11 +66,8 @@ services:
       - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-blerssi}
       - FIREBASE_MOCK_MODE=${FIREBASE_MOCK_MODE:-false}
       - FIREBASE_ALLOW_MOCK_FALLBACK=${FIREBASE_ALLOW_MOCK_FALLBACK:-false}
-      # Anchor Geometry Definition (x, y in meters; ref_rssi_1m in dBm; path_loss_n exponent)
-      # Current physical layout: 2 anchors only, 2 m apart on a straight line, tag
-      # placed 1 m from each of them. ref_rssi_1m values come from
-      # `python -m docker_trilateration.tools.rssi_calibrate --distance ...`.
-      - ANCHORS_JSON=[{"anchor_id":"anchor_1","x":0.0,"y":0.0,"ref_rssi_1m":-73.0,"path_loss_n":2.5},{"anchor_id":"anchor_2","x":2.0,"y":0.0,"ref_rssi_1m":-81.0,"path_loss_n":2.5}]
+      # Placeholder triangle for functional testing. Set measured geometry in .env.
+      - 'ANCHORS_JSON=${ANCHORS_JSON:-[{"anchor_id":"anchor_1","x":0.0,"y":0.0,"ref_rssi_1m":-73.0,"path_loss_n":2.5},{"anchor_id":"anchor_2","x":2.0,"y":0.0,"ref_rssi_1m":-81.0,"path_loss_n":2.5},{"anchor_id":"anchor_3","x":0.0,"y":2.0,"ref_rssi_1m":-75.0,"path_loss_n":2.5}]}'
 
 volumes:
   mosquitto-data:

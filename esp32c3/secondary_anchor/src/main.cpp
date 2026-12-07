@@ -14,6 +14,7 @@
 #include <esp_now.h>
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
+#include <esp_system.h>
 #include <NimBLEDevice.h>
 #include "AnchorProtocol.h"
 
@@ -21,7 +22,7 @@
 // FIRMWARE CONFIGURATION & IDENTIFICATION
 // =============================================================================
 #ifndef CURRENT_ANCHOR_ID
-#define CURRENT_ANCHOR_ID           ANCHOR_ID_SECONDARY_2  // Default: Anchor 2
+#define CURRENT_ANCHOR_ID           ANCHOR_ID_SECONDARY_1  // Default: Anchor 2
 #endif
 
 #define FIRMWARE_NAME               "ESP32C3-Secondary-Anchor"
@@ -29,6 +30,9 @@
 #define QUEUE_SIZE                  16
 #define WATCHDOG_TIMEOUT_SEC        10
 #define TELEMETRY_INTERVAL_MS       5000   // Periodic status log
+
+static constexpr unsigned MAX_SEND_ATTEMPTS = 3;
+static constexpr uint32_t SEND_CALLBACK_TIMEOUT_MS = 250;
 
 // Target MAC configuration (from protocol header or runtime override)
 static const uint8_t TARGET_MAC_RAW[6] = CONFIG_TARGET_TAG_MAC;
@@ -45,10 +49,12 @@ static uint8_t main_anchor_mac[6] = CONFIG_MAIN_ANCHOR_MAC;
 static NimBLEScan*          pBLEScan = nullptr;
 static NimBLEUUID*          pTargetUUID = nullptr;
 static QueueHandle_t        packetQueue = nullptr;
+static QueueHandle_t        sendResults = nullptr;
 static uint32_t             sequenceNumber = 0;
-static volatile uint32_t    totalPacketsSent = 0;
-static volatile uint32_t    totalPacketsSuccess = 0;
-static volatile uint32_t    totalPacketsFailed = 0;
+static uint32_t             totalPacketsSent = 0;
+static uint32_t             totalPacketsSuccess = 0;
+static uint32_t             totalPacketsFailed = 0;
+static uint32_t             totalSendRetries = 0;
 static volatile uint32_t    lastScanActivityTime = 0;
 static uint32_t             lastTelemetryTime = 0;
 static bool                 mainAnchorPeerAdded = false;
@@ -61,16 +67,18 @@ void initWiFiEspNow();
 void initBLEScan();
 void restartBLEScan();
 void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status);
-bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice);
+bool isTargetDevice(const NimBLEAdvertisedDevice* advertisedDevice, uint8_t* beaconId, bool& beaconMatch);
 
 // =============================================================================
 // BLE ADVERTISED DEVICE CALLBACK
 // =============================================================================
-class AdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
-    void onResult(NimBLEAdvertisedDevice* advertisedDevice) override {
+class AdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
+    void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
         lastScanActivityTime = millis();
 
-        if (!isTargetDevice(advertisedDevice)) {
+        uint8_t beaconId[6];
+        bool beaconMatch = false;
+        if (!isTargetDevice(advertisedDevice, beaconId, beaconMatch)) {
             return;
         }
 
@@ -89,7 +97,10 @@ class AdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         // Extract 6-byte raw MAC from address string for binary representation
         std::string addrStr = advertisedDevice->getAddress().toString();
         unsigned int b[6];
-        if (sscanf(addrStr.c_str(), "%02x:%02x:%02x:%02x:%02x:%02x",
+        if (beaconMatch) {
+            packet.is_ibeacon = 1;
+            memcpy(packet.tag_mac, beaconId, sizeof(beaconId));
+        } else if (sscanf(addrStr.c_str(), "%02x:%02x:%02x:%02x:%02x:%02x",
                    &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
             for (int i = 0; i < 6; i++) {
                 packet.tag_mac[i] = (uint8_t)b[i];
@@ -114,7 +125,7 @@ class AdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
 // =============================================================================
 // DEVICE FILTERING LOGIC
 // =============================================================================
-bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice) {
+bool isTargetDevice(const NimBLEAdvertisedDevice* advertisedDevice, uint8_t* beaconId, bool& beaconMatch) {
     TagFilterMode_t mode = CONFIG_TAG_FILTER_MODE;
 
     bool macMatch = false;
@@ -138,16 +149,11 @@ bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice) {
     // never match it. Layout:
     //   [0..1] company ID 0x004C (little endian), [2] subtype 0x02,
     //   [3] length 0x15, [4..19] 16-byte proximity UUID.
-    static const uint8_t targetBeaconUUID[16] = CONFIG_TARGET_IBEACON_UUID;
-    bool beaconMatch = false;
-    if (advertisedDevice->haveManufacturerData()) {
-        std::string mfg = advertisedDevice->getManufacturerData();
-        if (mfg.size() >= 20) {
-            const uint8_t *p = reinterpret_cast<const uint8_t*>(mfg.data());
-            if (p[0] == 0x4C && p[1] == 0x00 && p[2] == 0x02 && p[3] == 0x15 &&
-                memcmp(p + 4, targetBeaconUUID, 16) == 0) {
-                beaconMatch = true;
-            }
+    for (uint8_t index = 0; index < advertisedDevice->getManufacturerDataCount(); ++index) {
+        const std::string data = advertisedDevice->getManufacturerData(index);
+        if (get_ibeacon_id(reinterpret_cast<const uint8_t*>(data.data()), data.size(), beaconId)) {
+            beaconMatch = true;
+            break;
         }
     }
 
@@ -169,12 +175,33 @@ bool isTargetDevice(NimBLEAdvertisedDevice* advertisedDevice) {
 // ESP-NOW TRANSMIT CALLBACK
 // =============================================================================
 void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
-    totalPacketsSent++;
-    if (status == ESP_NOW_SEND_SUCCESS) {
-        totalPacketsSuccess++;
-    } else {
-        totalPacketsFailed++;
+    xQueueOverwrite(sendResults, &status);
+}
+
+bool sendReading(const EspNowRssiPacket_t& packet) {
+    // Anchors often hear the same beacon together. Stagger their sends so they
+    // don't both transmit while the main anchor is still receiving the beacon.
+    delay(35 + esp_random() % 81);
+    for (unsigned attempt = 0; attempt < MAX_SEND_ATTEMPTS; ++attempt) {
+        if (attempt > 0) {
+            ++totalSendRetries;
+            delay(55 + esp_random() % 121);
+        }
+        if (esp_now_send(main_anchor_mac, reinterpret_cast<const uint8_t*>(&packet), sizeof(packet)) != ESP_OK) {
+            continue;
+        }
+        esp_now_send_status_t status;
+        if (xQueueReceive(sendResults, &status, pdMS_TO_TICKS(SEND_CALLBACK_TIMEOUT_MS)) != pdTRUE) {
+            // A missing driver callback leaves no way to associate a later ACK
+            // with the right packet. Recover the secondary before more sends.
+            Serial.println(F("[ERROR] ESP-NOW send callback timed out. Restarting anchor."));
+            Serial.flush();
+            ESP.restart();
+            return false;
+        }
+        if (status == ESP_NOW_SEND_SUCCESS) return true;
     }
+    return false;
 }
 
 // =============================================================================
@@ -273,14 +300,19 @@ void initBLEScan() {
     char devName[32];
     snprintf(devName, sizeof(devName), "Anchor_%d", CURRENT_ANCHOR_ID);
     NimBLEDevice::init(devName);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9); // Max TX power for sensitivity
+    NimBLEDevice::setPower(9);
 
     pBLEScan = NimBLEDevice::getScan();
-    pBLEScan->setAdvertisedDeviceCallbacks(new AdvertisedDeviceCallbacks());
+    static AdvertisedDeviceCallbacks scanCallbacks;
+    pBLEScan->setScanCallbacks(&scanCallbacks, true);
+    pBLEScan->setMaxResults(0);
     
     // Crucial for continuous RSSI tracking: disable duplicate filtering!
     pBLEScan->setDuplicateFilter(false);
-    pBLEScan->setActiveScan(BLE_ACTIVE_SCAN);
+    // The tracker iBeacon carries its ID in the advertisement. Passive scanning
+    // lets NimBLE report it without waiting for a separate scan response.
+    pBLEScan->setActiveScan(false);
+    Serial.println(F("[BLE] Scan mode: passive"));
     pBLEScan->setInterval(BLE_SCAN_INTERVAL_MS);
     pBLEScan->setWindow(BLE_SCAN_WINDOW_MS);
 
@@ -296,12 +328,7 @@ void restartBLEScan() {
     if (!pBLEScan) return;
     pBLEScan->stop();
     delay(50);
-    // IMPORTANT: use the 3-argument overload. `start(0, false)` selects the
-    // blocking overload (start(duration, is_continue)) which waits forever
-    // with duration = 0 and trips the task watchdog. Passing nullptr as the
-    // completion callback starts a continuous scan without blocking.
-    pBLEScan->start(0, nullptr, false);
-    if (pBLEScan->isScanning()) {
+    if (pBLEScan->start(0)) {
         Serial.println(F("[BLE] Continuous scan started successfully"));
         lastScanActivityTime = millis();
     } else {
@@ -335,8 +362,9 @@ void setup() {
 
     // Create FreeRTOS Queue for thread-safe packet passing
     packetQueue = xQueueCreate(QUEUE_SIZE, sizeof(EspNowRssiPacket_t));
-    if (packetQueue == nullptr) {
-        Serial.println(F("[FATAL] Could not create packet queue! Halting..."));
+    sendResults = xQueueCreate(1, sizeof(esp_now_send_status_t));
+    if (packetQueue == nullptr || sendResults == nullptr) {
+        Serial.println(F("[FATAL] Could not create ESP-NOW queues! Halting..."));
         while (1) { delay(1000); }
     }
 
@@ -358,18 +386,15 @@ void loop() {
     // 2. Process queued packets and transmit via ESP-NOW
     EspNowRssiPacket_t packet;
     if (xQueueReceive(packetQueue, &packet, pdMS_TO_TICKS(10)) == pdTRUE) {
-        esp_err_t result = esp_now_send((uint8_t*)main_anchor_mac, (uint8_t*)&packet, sizeof(packet));
-        
+        ++totalPacketsSent;
+        const bool delivered = sendReading(packet);
+        if (delivered) ++totalPacketsSuccess;
+        else ++totalPacketsFailed;
         char tagMacStr[18];
-        mac_to_string(packet.tag_mac, tagMacStr, sizeof(tagMacStr));
-
-        if (result == ESP_OK) {
-            Serial.printf("[ANCHOR %d][TX] Tag: %s | RSSI: %d dBm | Seq: %lu | Status: OK\n",
-                          CURRENT_ANCHOR_ID, tagMacStr, packet.rssi, (unsigned long)packet.seq);
-        } else {
-            Serial.printf("[ANCHOR %d][TX] Tag: %s | RSSI: %d dBm | Seq: %lu | Send Error: 0x%X\n",
-                          CURRENT_ANCHOR_ID, tagMacStr, packet.rssi, (unsigned long)packet.seq, result);
-        }
+        format_tag_id(packet, tagMacStr, sizeof(tagMacStr));
+        Serial.printf("[ANCHOR %d][TX] Tag: %s | RSSI: %d dBm | Seq: %lu | %s\n",
+                      CURRENT_ANCHOR_ID, tagMacStr, packet.rssi, (unsigned long)packet.seq,
+                      delivered ? "Acknowledged" : "Unacknowledged");
     }
 
     // 3. BLE Scan Stall Detection & Recovery
@@ -382,12 +407,13 @@ void loop() {
     // 4. Periodic Status Telemetry
     if (now - lastTelemetryTime > TELEMETRY_INTERVAL_MS) {
         lastTelemetryTime = now;
-        Serial.printf("[STATUS] Anchor %d | Uptime: %lu s | Packets TX: %lu | Success: %lu | Fail: %lu | Heap: %lu B\n",
+        Serial.printf("[STATUS] Anchor %d | Uptime: %lu s | Packets TX: %lu | Success: %lu | Fail: %lu | Retries: %lu | Heap: %lu B\n",
                       CURRENT_ANCHOR_ID,
                       (unsigned long)(now / 1000),
                       (unsigned long)totalPacketsSent,
                       (unsigned long)totalPacketsSuccess,
                       (unsigned long)totalPacketsFailed,
+                      (unsigned long)totalSendRetries,
                       (unsigned long)ESP.getFreeHeap());
     }
 }

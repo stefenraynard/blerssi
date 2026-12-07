@@ -15,7 +15,7 @@
 // SYSTEM & PROTOCOL IDENTIFIERS
 // =============================================================================
 #define ESPNOW_PACKET_MAGIC         0xB1E5   // "BLE5" Magic identifier
-#define PROTOCOL_VERSION            0x01     // Protocol revision 1.0
+#define PROTOCOL_VERSION            0x02     // Protocol revision 2.0
 
 // Anchor Identification
 #define ANCHOR_ID_MAIN              1        // Main Anchor (Anchor 1) - BLE + ESP-NOW + Wi-Fi/MQTT
@@ -31,11 +31,11 @@
 // channel the main anchor is not listening on and ESP-NOW packets are lost.
 // Verify with: netsh wlan show interfaces  ->  "Channel"
 #ifndef CONFIG_WIFI_CHANNEL
-#define CONFIG_WIFI_CHANNEL         6
+#define CONFIG_WIFI_CHANNEL         1
 #endif
 
 #ifndef CONFIG_MAIN_ANCHOR_MAC
-#define CONFIG_MAIN_ANCHOR_MAC      {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF} // Default: Broadcast
+#define CONFIG_MAIN_ANCHOR_MAC      {0x20, 0x50, 0x0D, 0xE6, 0x98, 0xFC}
 #endif
 
 // Broadcast MAC address for ESP-NOW pairing / discovery
@@ -83,7 +83,7 @@ typedef enum {
 #define BLE_SCAN_STALL_TIMEOUT_MS   15000    // 15 seconds
 
 // =============================================================================
-// ESP-NOW PACKET STRUCTURE (22 Bytes Wire-Packed)
+// ESP-NOW PACKET STRUCTURE (23 Bytes Wire-Packed)
 // =============================================================================
 #pragma pack(push, 1)
 
@@ -91,7 +91,8 @@ typedef struct {
     uint16_t magic;           // Packet magic header (ESPNOW_PACKET_MAGIC)
     uint8_t  version;         // Protocol version (PROTOCOL_VERSION)
     uint8_t  anchor_id;       // Sending anchor ID (e.g., ANCHOR_ID_SECONDARY_1)
-    uint8_t  tag_mac[6];      // BLE MAC address of the detected asset tag
+    uint8_t  tag_mac[6];      // BLE address for legacy tags
+    uint8_t  is_ibeacon;      // For iBeacon, tag_mac[0..3] holds major/minor in network order
     int8_t   rssi;            // Filtered / raw RSSI value in dBm (e.g., -65)
     int8_t   tx_power;        // Advertised TX power in dBm (0 if not advertised)
     uint32_t seq;             // Monotonically increasing sequence number from anchor
@@ -102,7 +103,7 @@ typedef struct {
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(EspNowRssiPacket_t) == 22, "EspNowRssiPacket_t size must be exactly 22 bytes");
+static_assert(sizeof(EspNowRssiPacket_t) == 23, "EspNowRssiPacket_t size must be exactly 23 bytes");
 #endif
 
 // =============================================================================
@@ -140,6 +141,27 @@ static inline void mac_to_string(const uint8_t mac[6], char *out_str, size_t max
     if (!out_str || max_len < 18) return;
     snprintf(out_str, max_len, "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+// The configured proximity UUID namespaces the major/minor pair.
+static inline bool get_ibeacon_id(const uint8_t* data, size_t size, uint8_t* id) {
+    static const uint8_t uuid[16] = CONFIG_TARGET_IBEACON_UUID;
+    if (size < 25 || data[0] != 0x4C || data[1] != 0x00 ||
+        data[2] != 0x02 || data[3] != 0x15 || memcmp(data + 4, uuid, sizeof(uuid)) != 0) {
+        return false;
+    }
+    memcpy(id, data + 20, 4);
+    memset(id + 4, 0, 2);
+    return true;
+}
+
+static inline void format_tag_id(const EspNowRssiPacket_t& packet, char* out, size_t size) {
+    if (packet.is_ibeacon) {
+        snprintf(out, size, "ibeacon-%02X%02X-%02X%02X",
+                 packet.tag_mac[0], packet.tag_mac[1], packet.tag_mac[2], packet.tag_mac[3]);
+    } else {
+        mac_to_string(packet.tag_mac, out, size);
+    }
 }
 
 static inline bool mac_equals(const uint8_t mac_a[6], const uint8_t mac_b[6]) {

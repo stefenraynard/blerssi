@@ -226,14 +226,14 @@ Aggregated payloads are published to topic:
 
 ## 8. Network Configuration Reference
 
-Edit the Wi-Fi and MQTT credentials in `esp32c3/main_anchor/src/main.cpp` or provide them via `platformio.ini` `build_flags`:
+Create the ignored local file `esp32c3/main_anchor/src/local_config.h` using the settings below. Use the Docker host LAN address and the same MQTT credentials as Docker.
 
 ```cpp
-#define CONFIG_WIFI_SSID        "Your_WiFi_SSID"
-#define CONFIG_WIFI_PASSWORD    "Your_WiFi_Password"
+#define CONFIG_WIFI_SSID        ""
+#define CONFIG_WIFI_PASSWORD    ""
 #define CONFIG_MQTT_BROKER      "192.168.1.100"
 #define CONFIG_MQTT_PORT        1883
-#define CONFIG_MQTT_USER        ""
+#define CONFIG_MQTT_USER        "tracker"
 #define CONFIG_MQTT_PASS        ""
 #define CONFIG_MQTT_CLIENT_ID   "ESP32C3_Main_Anchor_01"
 #define CONFIG_MQTT_BASE_TOPIC  "tracker/tag"

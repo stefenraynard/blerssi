@@ -35,6 +35,7 @@ class MqttDownlinkPublisher:
         self.client_id = client_id
         self._client: Optional[Any] = None
         self._connected = False
+        self.on_buzz_result = None
 
     def connect(self):
         if not PAHO_AVAILABLE:
@@ -45,6 +46,8 @@ class MqttDownlinkPublisher:
             self._client = mqtt.Client(client_id=self.client_id)
             if self.username and self.password:
                 self._client.username_pw_set(self.username, self.password)
+            self._client.on_connect = self._subscribe_results
+            self._client.on_message = self._read_result
             self._client.connect(self.broker_host, self.broker_port, keepalive=60)
             self._client.loop_start()
             self._connected = True
@@ -62,18 +65,24 @@ class MqttDownlinkPublisher:
         else:
             logger.debug(f"[Mock MQTT Pub] {topic} -> {payload}")
 
-    def publish_downlink_command(self, cmd: DownlinkCommand):
-        """Publish buzzer or LED trigger command to tracker/command/buzz or tracker/tag/{tag_id}/command."""
-        topic = f"tracker/tag/{cmd.tag_id}/command"
-        payload = json.dumps(cmd.to_dict())
+    def _subscribe_results(self, client, userdata, flags, rc):
+        if rc == 0:
+            client.subscribe("tracker/command/buzz/result", qos=1)
 
-        if self._client and self._connected:
-            self._client.publish(topic, payload, qos=1)
-            # Also publish to general command topic for Main Anchor
-            self._client.publish("tracker/command/buzz", payload, qos=1)
-            logger.info(f"Sent MQTT downlink command to {topic}: {payload}")
-        else:
-            logger.info(f"[Mock MQTT Downlink] {topic} -> {payload}")
+    def _read_result(self, client, userdata, msg):
+        try:
+            result = json.loads(msg.payload)
+            if self.on_buzz_result and isinstance(result, dict):
+                self.on_buzz_result(result)
+        except (ValueError, TypeError):
+            logger.warning("Malformed buzz result")
+
+    def publish_downlink_command(self, cmd: DownlinkCommand, request_id=None):
+        if self._client and self._client.is_connected():
+            payload = cmd.to_dict()
+            payload["request_id"] = request_id
+            return self._client.publish("tracker/command/buzz", json.dumps(payload), qos=1).rc == mqtt.MQTT_ERR_SUCCESS
+        return False
 
     def disconnect(self):
         if self._client and self._connected:

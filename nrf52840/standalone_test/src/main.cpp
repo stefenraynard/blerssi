@@ -25,7 +25,7 @@
 // ============================================================================
 #define STANDALONE_ADV_INTERVAL_MS    3000
 #define STANDALONE_ADV_INTERVAL_UNITS 4800    // 4800 * 0.625ms = 3000ms (every 3 seconds)
-#define STANDALONE_TX_POWER_DBM       0
+#define STANDALONE_TX_POWER_DBM       4
 #define STANDALONE_DEVICE_NAME        "nRF52-STANDALONE-TEST"
 
 // iBeacon Parameters
@@ -142,7 +142,7 @@ static void print_power_and_channels(void) {
     Serial.println(" Channel Frequencies: Ch 37 = 2402 MHz | Ch 38 = 2426 MHz | Ch 39 = 2480 MHz");
     Serial.printf(" Advert Interval    : %u ms (2.00 Hz, %u units)\r\n", 
                   STANDALONE_ADV_INTERVAL_MS, STANDALONE_ADV_INTERVAL_UNITS);
-    Serial.printf(" Radio TX Power     : %d dBm (Class 2 Low Power)\r\n", STANDALONE_TX_POWER_DBM);
+    Serial.printf(" Radio TX Power     : %+d dBm\r\n", Bluefruit.getTxPower());
 }
 
 static void print_packet_breakdown(void) {

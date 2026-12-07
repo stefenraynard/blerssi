@@ -2,15 +2,48 @@
   "rules": {
     ".read": false,
     ".write": false,
-
-    "tags": {
-      ".read": true,
-      ".write": false
+    "members": {
+      "$uid": { ".read": "auth != null && auth.uid === $uid" }
     },
-
+    "tags": {
+      ".read": "auth != null && root.child('members').child(auth.uid).val() === true",
+      "$tag": {
+        "name": {
+          ".write": "auth != null && root.child('members').child(auth.uid).val() === true && (data.exists() || root.child('room/devices').child($tag).exists() || root.child('tags').child($tag).child('location').exists())",
+          ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100"
+        }
+      }
+    },
+    "userTags": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid && root.child('members').child($uid).val() === true",
+        "$tag": {
+          ".write": "auth != null && auth.uid === $uid && root.child('members').child($uid).val() === true",
+          ".validate": "$tag.matches(/^(ibeacon-[0-9A-F]{4}-[0-9A-F]{4}|([0-9A-F]{2}:){5}[0-9A-F]{2})$/) && newData.hasChildren(['name','added_at'])",
+          "name": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100" },
+          "mac": { ".validate": "newData.isString() && newData.val().matches(/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/)" },
+          "added_at": { ".validate": "newData.isNumber() && newData.val() <= now + 5000" },
+          "$other": { ".validate": false }
+        }
+      }
+    },
+    "room": {
+      ".read": "auth != null && root.child('members').child(auth.uid).val() === true",
+      "requests": {
+        "$request": {
+          ".write": "auth != null && root.child('members').child(auth.uid).val() === true && !data.exists() && !root.child('room/results').child($request).exists() && newData.exists()",
+          ".validate": "$request.matches(/^[-_A-Za-z0-9]{20}$/) && newData.hasChildren(['action','created_at']) && newData.child('created_at').isNumber() && newData.child('created_at').val() >= now - 30000 && newData.child('created_at').val() <= now + 5000 && (newData.child('action').val() === 'capture' || newData.child('action').val() === 'fit' || newData.child('action').val() === 'activate')"
+        }
+      }
+    },
     "commands": {
-      ".read": true,
-      ".write": true
+      "buzz": {
+        "$tag": {
+          ".read": "auth != null && root.child('members').child(auth.uid).val() === true",
+          ".write": "auth != null && root.child('members').child(auth.uid).val() === true && data.child('trigger').val() !== true && newData.child('trigger').val() === true",
+          ".validate": "newData.hasChildren(['trigger','timestamp','duration_ms']) && !newData.child('status').exists() && !newData.child('message').exists() && newData.child('timestamp').isNumber() && newData.child('timestamp').val() >= now - 30000 && newData.child('timestamp').val() <= now + 5000 && newData.child('duration_ms').isNumber() && newData.child('duration_ms').val() >= 1000 && newData.child('duration_ms').val() <= 15000"
+        }
+      }
     }
   }
 }

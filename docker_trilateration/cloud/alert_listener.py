@@ -1,3 +1,5 @@
+from collections import deque
+import re
 """Firebase Alert Listener for Downlink Command Triggers (e.g., Buzz Tag)."""
 import logging
 import threading
@@ -27,11 +29,12 @@ class FirebaseAlertListener:
     ):
         self.firebase = firebase_service
         self.publisher = downlink_publisher
+        self.results = deque(maxlen=100)
+        self.publisher.on_buzz_result = self.results.append
         self.poll_interval = poll_interval
         
         self._is_running = False
         self._thread: Optional[threading.Thread] = None
-        self._processed_commands: Dict[str, float] = {}
 
     def start(self):
         """Start listening thread."""
@@ -79,24 +82,44 @@ class FirebaseAlertListener:
                     cmd_data["dispatched_at"] = time.time()
             return
 
-        # Real Firebase Realtime DB check
-        if self.firebase._db_ref:
-            try:
-                commands_ref = self.firebase._db_ref.child("commands/buzz")
-                snapshot = commands_ref.get()
-                if isinstance(snapshot, dict):
-                    for tag_id, item in snapshot.items():
-                        if isinstance(item, dict) and item.get("trigger") is True:
-                            cmd_id = f"{tag_id}_{item.get('timestamp', time.time())}"
-                            if cmd_id not in self._processed_commands:
-                                self._processed_commands[cmd_id] = time.time()
-                                duration = int(item.get("duration_ms", 3000))
-                                
-                                logger.info(f"Firebase Trigger: Buzz tag '{tag_id}' for {duration}ms")
-                                cmd = DownlinkCommand(tag_id=tag_id, command="buzz", duration_ms=duration)
-                                self.publisher.publish_downlink_command(cmd)
-                                
-                                # Reset trigger in database
-                                commands_ref.child(tag_id).update({"trigger": False, "acknowledged_at": time.time()})
-            except Exception as e:
-                logger.debug(f"Firebase poll check error: {e}")
+        if self.firebase._db_ref is None:
+            return
+        commands_ref = self.firebase._db_ref.child("commands/buzz")
+        while self.results:
+            result = self.results[0]
+            tag, request_id = result.get("tag_id"), result.get("request_id")
+            if isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9:-]{1,64}", tag):
+                def finish(current):
+                    if (isinstance(current, dict) and current.get("trigger") is True
+                            and str(current.get("timestamp")) == request_id):
+                        delivered = result.get("status") == "delivered"
+                        current.update(trigger=False, status="delivered" if delivered else "failed")
+                        if not delivered:
+                            current["message"] = "Gateway could not confirm the BLE write."
+                    return current
+                commands_ref.child(tag).transaction(finish)
+            self.results.popleft()
+
+        commands = commands_ref.get() or {}
+        now = time.time()
+        for tag, item in commands.items():
+            if not isinstance(item, dict) or item.get("trigger") is not True:
+                continue
+            stamp = item.get("timestamp")
+            age = now - stamp / 1000 if isinstance(stamp, (int, float)) else float("inf")
+            if age > 20 or age < -5:
+                def expire(current):
+                    if (isinstance(current, dict) and current.get("timestamp") == stamp
+                            and current.get("trigger") is True):
+                        current.update(trigger=False, status="failed", message="Gateway confirmation timed out.")
+                    return current
+                commands_ref.child(tag).transaction(expire)
+                continue
+            if item.get("status") == "sent":
+                continue
+            duration = item.get("duration_ms", 10000)
+            if not isinstance(duration, (int, float)) or not 1000 <= duration <= 15000:
+                continue
+            cmd = DownlinkCommand(tag_id=tag, command="buzz", duration_ms=int(duration))
+            if self.publisher.publish_downlink_command(cmd, request_id=str(stamp)):
+                commands_ref.child(tag).child("status").set("sent")

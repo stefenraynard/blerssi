@@ -13,6 +13,7 @@ try:  # Normal case: imported as part of the docker_trilateration package.
     from .mqtt.publisher import MqttDownlinkPublisher
     from .cloud.firebase_service import FirebaseService
     from .cloud.alert_listener import FirebaseAlertListener
+    from .cloud.room_calibration import RoomCalibration
 except ImportError:  # Flat deployment (e.g. /app/pipeline.py): modules are top-level.
     from config.settings import Settings, get_settings
     from models.schemas import AggregatedTagReading, FilteredPositionResult, RawRssiMeasurement
@@ -23,6 +24,7 @@ except ImportError:  # Flat deployment (e.g. /app/pipeline.py): modules are top-
     from mqtt.publisher import MqttDownlinkPublisher
     from cloud.firebase_service import FirebaseService
     from cloud.alert_listener import FirebaseAlertListener
+    from cloud.room_calibration import RoomCalibration
 
 logger = logging.getLogger("pipeline")
 
@@ -33,19 +35,8 @@ class TrilaterationPipeline:
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
 
-        # 1. Stage 1: 1D Kalman Bank for Anchor RSSI
-        self.rssi_filter_bank = RssiKalmanBank(
-            q=self.settings.RSSI_KALMAN_Q,
-            r=self.settings.RSSI_KALMAN_R,
-            outlier_sigma=self.settings.RSSI_OUTLIER_THRESHOLD_SIGMA,
-        )
-
-        # 2. Stage 2: 2D Kinematic Kalman Bank for Tag Position
-        self.pos_filter_bank = PositionKalmanBank(
-            q_accel=self.settings.POS_KALMAN_Q_ACCEL,
-            r_base=self.settings.POS_KALMAN_R_BASE,
-            max_velocity=self.settings.POS_KALMAN_MAX_VELOCITY,
-        )
+        self._reset_filters()
+        self._room_version = None
 
         # 3. MQTT Downlink & Position Publisher
         self.publisher = MqttDownlinkPublisher(
@@ -64,6 +55,8 @@ class TrilaterationPipeline:
             mock_mode=self.settings.FIREBASE_MOCK_MODE,
             allow_mock_fallback=self.settings.FIREBASE_ALLOW_MOCK_FALLBACK,
         )
+
+        self.calibration = RoomCalibration(self.firebase._db_ref)
 
         # 5. Firebase Alert Listener
         self.alert_listener = FirebaseAlertListener(
@@ -86,9 +79,25 @@ class TrilaterationPipeline:
             password=self.settings.MQTT_PASSWORD,
             client_id=self.settings.MQTT_CLIENT_ID,
             aggregator=self.aggregator,
+            measurement_listener=self.calibration.observe,
         )
 
         self._position_listeners: list[Callable[[FilteredPositionResult], None]] = []
+
+    def _reset_filters(self):
+        # 1. Stage 1: 1D Kalman Bank for Anchor RSSI
+        self.rssi_filter_bank = RssiKalmanBank(
+            q=self.settings.RSSI_KALMAN_Q,
+            r=self.settings.RSSI_KALMAN_R,
+            outlier_sigma=self.settings.RSSI_OUTLIER_THRESHOLD_SIGMA,
+        )
+
+        # 2. Stage 2: 2D Kinematic Kalman Bank for Tag Position
+        self.pos_filter_bank = PositionKalmanBank(
+            q_accel=self.settings.POS_KALMAN_Q_ACCEL,
+            r_base=self.settings.POS_KALMAN_R_BASE,
+            max_velocity=self.settings.POS_KALMAN_MAX_VELOCITY,
+        )
 
     def add_position_listener(self, callback: Callable[[FilteredPositionResult], None]):
         """Register an observer for processed position updates."""
@@ -97,7 +106,14 @@ class TrilaterationPipeline:
     def process_aggregated_batch(self, batch: AggregatedTagReading) -> Optional[FilteredPositionResult]:
         """Core pipeline execution for a synchronized batch of anchor readings."""
         tag_id = batch.tag_id
-        raw_rssi = batch.readings
+        active = self.calibration.active
+        version, _, anchors = active if active else (None, None, self.settings.ANCHORS)
+        if self._room_version != version:
+            self._reset_filters()
+            self._room_version = version
+        raw_rssi = {aid: rssi for aid, rssi in batch.readings.items() if aid in anchors}
+        if len(raw_rssi) < self.settings.AGGREGATION_MIN_ANCHORS:
+            return None
         now = batch.timestamp or time.time()
 
         # Step 1: Stage 1 Kalman Filtering on raw RSSI per anchor
@@ -113,7 +129,7 @@ class TrilaterationPipeline:
                 tag_id=tag_id,
                 raw_rssi=raw_rssi,
                 filtered_rssi=filtered_rssi,
-                anchors_config=self.settings.ANCHORS,
+                anchors_config=anchors,
                 solver=self.settings.TRILATERATION_SOLVER,
                 huber_delta=self.settings.TRILATERATION_HUBER_DELTA,
                 timestamp=now,
@@ -178,6 +194,7 @@ class TrilaterationPipeline:
         """Start all pipeline services."""
         logger.info("Starting Trilateration & Cloud Pipeline...")
         self.publisher.connect()
+        self.calibration.start()
         self.alert_listener.start()
         self.consumer.start()
         logger.info("Trilateration & Cloud Pipeline is LIVE.")
@@ -186,6 +203,7 @@ class TrilaterationPipeline:
         """Gracefully shut down all pipeline services."""
         logger.info("Stopping Trilateration & Cloud Pipeline...")
         self.consumer.stop()
+        self.calibration.stop()
         self.alert_listener.stop()
         self.publisher.disconnect()
         logger.info("Pipeline stopped cleanly.")

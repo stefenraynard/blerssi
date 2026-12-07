@@ -51,49 +51,31 @@ class SlidingWindowAggregator:
 
     def add_reading(self, tag_id: str, anchor_id: str, rssi: float, timestamp: Optional[float] = None) -> Optional[AggregatedTagReading]:
         """Record an incoming anchor measurement for a tag."""
-        now = timestamp or time.time()
+        sample_time = timestamp if timestamp is not None else time.time()
         ready_batch: Optional[AggregatedTagReading] = None
 
         with self._lock:
-            # Clean expired readings older than window_sec * 2
-            cutoff = now - (self.window_sec * 2.0)
             tag_buf = self._buffers[tag_id]
-            
-            for aid in list(tag_buf.keys()):
+            newest = max(sample_time, max((t for readings in tag_buf.values()
+                                           for _, t in readings), default=sample_time))
+            cutoff = newest - self.window_sec
+            if sample_time < cutoff or sample_time <= self._last_flush.get(tag_id, float("-inf")):
+                return None
+            for aid in list(tag_buf):
                 tag_buf[aid] = [(r, t) for r, t in tag_buf[aid] if t >= cutoff]
                 if not tag_buf[aid]:
                     del tag_buf[aid]
 
-            # Append current reading
-            tag_buf[anchor_id].append((rssi, now))
-
-            # Check if we have enough distinct anchors
-            num_anchors = len(tag_buf)
-            last_flush_time = self._last_flush.get(tag_id, 0.0)
-            time_since_flush = now - last_flush_time
-
-            # Emit condition: all min_anchors present OR window_sec expired with >= min_anchors
-            if num_anchors >= self.min_anchors and time_since_flush >= self.min_emit_interval:
-                # Average recent readings per anchor within the window
-                avg_readings: Dict[str, float] = {}
-                for aid, items in tag_buf.items():
-                    window_items = [r for r, t in items if (now - t) <= self.window_sec]
-                    if window_items:
-                        avg_readings[aid] = float(sum(window_items) / len(window_items))
-                    elif items:
-                        avg_readings[aid] = float(items[-1][0])
-
-                if len(avg_readings) >= self.min_anchors:
-                    ready_batch = AggregatedTagReading(
-                        tag_id=tag_id,
-                        readings=avg_readings,
-                        timestamp=now,
-                    )
-                    # Do NOT clear the buffer. Keep the most recent reading per
-                    # anchor so the next incoming message can emit immediately
-                    # instead of waiting for all three anchors to report again.
-                    # Old entries are pruned by the cutoff above.
-                    self._last_flush[tag_id] = now
+            tag_buf[anchor_id].append((rssi, sample_time))
+            if len(tag_buf) >= self.min_anchors:
+                ready_batch = AggregatedTagReading(
+                    tag_id=tag_id,
+                    readings={aid: sum(r for r, _ in items) / len(items)
+                              for aid, items in tag_buf.items()},
+                    timestamp=newest,
+                )
+                tag_buf.clear()
+                self._last_flush[tag_id] = newest
 
         if ready_batch and self.callback:
             try:
@@ -104,45 +86,18 @@ class SlidingWindowAggregator:
         return ready_batch
 
     def flush_expired(self, max_wait_sec: Optional[float] = None) -> List[AggregatedTagReading]:
-        """Periodically check and flush any tags that have waited longer than window_sec."""
-        now = time.time()
-        timeout = max_wait_sec or self.window_sec
-        batches: List[AggregatedTagReading] = []
-
+        """Expire partial batches that can no longer contribute to a fresh fix."""
+        cutoff = time.time() - (max_wait_sec or self.window_sec)
         with self._lock:
             for tag_id, tag_buf in list(self._buffers.items()):
-                if not tag_buf:
-                    continue
-                # Find oldest timestamp in buffer
-                all_ts = [t for items in tag_buf.values() for _, t in items]
-                if not all_ts:
-                    continue
-                oldest = min(all_ts)
-                
-                if (now - oldest) >= timeout and len(tag_buf) >= self.min_anchors:
-                    avg_readings = {
-                        aid: float(sum(r for r, _ in items) / len(items))
-                        for aid, items in tag_buf.items()
-                        if items
-                    }
-                    if len(avg_readings) >= self.min_anchors:
-                        batch = AggregatedTagReading(
-                            tag_id=tag_id,
-                            readings=avg_readings,
-                            timestamp=now,
-                        )
-                        batches.append(batch)
-                        tag_buf.clear()
-                        self._last_flush[tag_id] = now
-
-        for b in batches:
-            if self.callback:
-                try:
-                    self.callback(b)
-                except Exception as e:
-                    logger.error(f"Error in aggregator callback: {e}", exc_info=True)
-
-        return batches
+                for aid in list(tag_buf):
+                    tag_buf[aid] = [(r, t) for r, t in tag_buf[aid] if t >= cutoff]
+                    if not tag_buf[aid]:
+                        del tag_buf[aid]
+                if not tag_buf and self._last_flush.get(tag_id, 0) < cutoff:
+                    del self._buffers[tag_id]
+                    self._last_flush.pop(tag_id, None)
+        return []
 
 
 class MqttTagConsumer:
@@ -156,6 +111,7 @@ class MqttTagConsumer:
         password: Optional[str] = None,
         client_id: str = "trilateration-consumer",
         aggregator: Optional[SlidingWindowAggregator] = None,
+        measurement_listener: Optional[Callable[[RawRssiMeasurement], None]] = None,
     ):
         self.broker_host = broker_host
         self.broker_port = broker_port
@@ -163,6 +119,7 @@ class MqttTagConsumer:
         self.password = password
         self.client_id = client_id
         self.aggregator = aggregator or SlidingWindowAggregator()
+        self.measurement_listener = measurement_listener
 
         self._client: Optional[Any] = None
         self._is_running = False
@@ -198,6 +155,7 @@ class MqttTagConsumer:
             # {"tag_id": "...", "anchors": [{"id": 1, "name": "Anchor_1", "rssi": -63}, ...]}
             if isinstance(data.get("anchors"), list):
                 tid = data.get("tag_id") or tag_id or "unknown_tag"
+                received_at = time.time()
                 for item in data["anchors"]:
                     if not isinstance(item, dict):
                         continue
@@ -210,12 +168,16 @@ class MqttTagConsumer:
                         elif item.get("name"):
                             aid = str(item["name"]).strip().lower().replace(" ", "_")
 
+                    age_ms = item.get("age_ms", 0)
+                    if not isinstance(age_ms, (int, float)) or not 0 <= age_ms <= self.aggregator.window_sec * 1000:
+                        continue
                     rssi = item.get("rssi")
                     if aid and isinstance(rssi, (int, float)):
                         results.append(RawRssiMeasurement(
                             tag_id=str(tid),
                             anchor_id=str(aid),
                             rssi=float(rssi),
+                            timestamp=received_at - age_ms / 1000,
                         ))
                 return results
 
@@ -271,6 +233,8 @@ class MqttTagConsumer:
 
     def feed_measurement(self, m: RawRssiMeasurement):
         """Directly inject a measurement into the sliding window aggregator."""
+        if self.measurement_listener:
+            self.measurement_listener(m)
         self.aggregator.add_reading(
             tag_id=m.tag_id,
             anchor_id=m.anchor_id,

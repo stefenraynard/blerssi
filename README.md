@@ -19,7 +19,7 @@ blerssi/
 ├── platformio.ini                      # Unified PlatformIO config for all targets
 ├── esp32c3/                            # ESP32-C3 Firmware Suite
 │   ├── common/
-│   │   └── AnchorProtocol.h            # 22-byte wire-packed struct & BLE filter
+│   │   └── AnchorProtocol.h            # 23-byte wire-packed struct & BLE filter
 │   ├── main_anchor/                    # Main Anchor (Anchor 1 + ESP-NOW RX + MQTT Gateway)
 │   │   └── src/main.cpp
 │   ├── secondary_anchor/               # Secondary Anchors (Anchors 2 & 3 + ESP-NOW TX)
@@ -82,25 +82,34 @@ pio run -e nrf52840_standalone_test
    - Instantly relay RSSI packets to the Main Anchor via ESP-NOW without needing router Wi-Fi association.
 2. **Main Anchor (Anchor 1)**:
    - Target environment: `main_anchor`.
-   - Scans local BLE RSSI, receives ESP-NOW packets from Anchors 2 & 3, batches readings into a 250ms window, and publishes a single bundled JSON payload to MQTT:
+   - Scans local BLE RSSI, receives ESP-NOW packets from anchors 2 and 3, and publishes new readings per tag to MQTT. Each batch may contain fewer than three anchors.
      ```json
      {
-       "tag_mac": "F2:A1:B3:C4:D5:E6",
+       "tag_id": "ibeacon-0001-002A",
        "seq": 142,
-       "count": 3,
-       "readings": [
-         {"anchor_id": 1, "rssi": -65, "age_ms": 10},
-         {"anchor_id": 2, "rssi": -72, "age_ms": 45},
-         {"anchor_id": 3, "rssi": -68, "age_ms": 20}
+       "uptime_ms": 123456,
+       "anchors": [
+         {"id": 1, "rssi": -65, "age_ms": 10},
+         {"id": 2, "rssi": -72, "age_ms": 45},
+         {"id": 3, "rssi": -68, "age_ms": 20}
        ]
      }
      ```
+
+### Three-anchor bench test
+
+- Flash all three anchors together when changing the shared ESP-NOW packet version. Flash `main_anchor` to COM15, `secondary_anchor_2` to COM12, and `secondary_anchor_3` to COM16 using the root PlatformIO project for these ESP32 boards.
+- Both secondaries send to the main anchor at `CC:7B:5C:99:0F:A4` on channel 6. Check the main anchor's serial output for its current Wi-Fi channel and MQTT connection.
+- Power the tag and check for all three anchor IDs across its MQTT RSSI messages. The Docker service requires fresh observations from three configured anchors within the aggregation window before publishing a position.
+- The Compose defaults describe a placeholder triangle. For calibration, set `ANCHORS_JSON` in `docker_trilateration/.env` to the measured coordinates and per-anchor RSSI parameters. Assign each physical tag a unique iBeacon major/minor pair under the configured proximity UUID.
 
 ---
 
 ## 3. Python Docker Trilateration & Firebase Pipeline
 
 ### Running the Container:
+For a new setup, [create the local MQTT password file](docker_trilateration/README.md#quick-start) before starting Docker Compose.
+
 ```bash
 cd docker_trilateration
 cp .env.example .env
