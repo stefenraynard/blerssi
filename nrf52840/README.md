@@ -162,8 +162,8 @@ When an active scanner probes the tag, the tag transmits:
 ## 5. Non-Blocking Buzzer and LED Driver
 
 ### 5.1 Hardware Interface
-- **LED Output**: `PIN_ALERT_LED` (Onboard Red LED on Pin 13 / P0.26 / P1.15).
-- **Active Buzzer Output**: `PIN_ALERT_BUZZER` (GPIO P0.10 / D2).
+- **Bare module alert wiring**: LED on `P0.20`, active buzzer driver on `P0.17`. Both outputs are active high.
+- **Development board wiring**: The Feather, XIAO, and DK targets use their board-specific alert pins. Use the bare-module target only when `P0.20` and `P0.17` are free. The Feather Express and DK connect these pins to onboard flash.
   - Designed for a 3V active buzzer driven via an NPN transistor (2N2222 / 2N3904) or N-channel MOSFET (BSS138) with a flyback diode.
 
 ### 5.2 State Machine
@@ -253,6 +253,11 @@ Designed for immediate bench verification when plugged into a PC via USB:
 
 ### Build Production Tag Firmware
 ```bash
+# Build the bare-module alert tag (P0.20 LED, P0.17 buzzer, LDO mode)
+pio run -e nrf52840_tag_bare
+# From the standalone nrf52840 PlatformIO project:
+pio run -d nrf52840 -e tag_bare_nrf52840
+
 # Build for Adafruit Feather nRF52840
 pio run -d nrf52840 -e tag_feather_nrf52840
 

@@ -61,7 +61,20 @@ static TagTelemetryData s_telemetry = {
 // Internal Power Management: DC-DC Configuration
 // ============================================================================
 
-static void enable_internal_dcdc(void) {
+static void configure_internal_power(void) {
+#ifdef TAG_BARE_MODULE
+    // Keep the bare-module target in LDO mode; it may lack buck inductors.
+    const uint32_t reg1 = sd_power_dcdc_mode_set(NRF_POWER_DCDC_DISABLE);
+    if (reg1 != NRF_SUCCESS) {
+        LOG_PRINTF("[POWER] Could not disable REG1 DC-DC: %lu\r\n", (unsigned long)reg1);
+    }
+#if defined(POWER_DCDCEN0_DCDCEN_Msk)
+    const uint32_t reg0 = sd_power_dcdc0_mode_set(NRF_POWER_DCDC_DISABLE);
+    if (reg0 != NRF_SUCCESS) {
+        LOG_PRINTF("[POWER] Could not disable REG0 DC-DC: %lu\r\n", (unsigned long)reg0);
+    }
+#endif
+#else
     LOG_PRINTLN("[POWER] Configuring Internal DC-DC Buck Regulators...");
 
     // 1. Enable REG1 DC-DC (Core / Radio supply from VDD)
@@ -92,6 +105,7 @@ static void enable_internal_dcdc(void) {
     LOG_PRINTF("[POWER] DCDCEN Register Status: 0x%08lX (REG1 DC-DC Active = %s)\r\n", 
                (unsigned long)NRF_POWER->DCDCEN, reg1_on ? "YES" : "NO");
     LOG_PRINTLN("[POWER] Active radio peak current reduced from ~14.8mA (LDO) to ~4.8mA (DC-DC)!");
+#endif
 }
 
 // ============================================================================
@@ -244,7 +258,7 @@ void ble_beacon_init(void) {
     Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
 
     // Enable hardware DC-DC buck converter to drastically reduce radio RX/TX current
-    enable_internal_dcdc();
+    configure_internal_power();
 
     // 1. Setup Standard Immediate Alert Service (UUID 0x1802)
     LOG_PRINTLN("[GATT] Setting up Immediate Alert Service (UUID 0x1802)...");
