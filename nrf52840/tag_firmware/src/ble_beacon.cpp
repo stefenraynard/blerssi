@@ -37,6 +37,7 @@ static BLEBeacon s_beacon(s_beacon_uuid, BEACON_MAJOR, BEACON_MINOR, BEACON_TX_P
 static uint16_t s_conn_handle = BLE_CONN_HANDLE_INVALID;
 static uint32_t s_conn_start_ms = 0;
 static uint32_t s_tx_counter = 0;
+static TaskHandle_t s_tag_loop_task = nullptr;
 
 // Telemetry Payload structure for Manufacturer Data / Scan Response
 #pragma pack(push, 1)
@@ -58,12 +59,11 @@ static TagTelemetryData s_telemetry = {
 };
 
 // ============================================================================
-// Internal Power Management: DC-DC Configuration
+// Internal Power Management: LDO Mode
 // ============================================================================
 
-static void configure_internal_power(void) {
-#ifdef TAG_BARE_MODULE
-    // Keep the bare-module target in LDO mode; it may lack buck inductors.
+static void disable_dc_dc(void) {
+    // Use the SoftDevice API once Bluefruit has initialized S140.
     const uint32_t reg1 = sd_power_dcdc_mode_set(NRF_POWER_DCDC_DISABLE);
     if (reg1 != NRF_SUCCESS) {
         LOG_PRINTF("[POWER] Could not disable REG1 DC-DC: %lu\r\n", (unsigned long)reg1);
@@ -73,38 +73,6 @@ static void configure_internal_power(void) {
     if (reg0 != NRF_SUCCESS) {
         LOG_PRINTF("[POWER] Could not disable REG0 DC-DC: %lu\r\n", (unsigned long)reg0);
     }
-#endif
-#else
-    LOG_PRINTLN("[POWER] Configuring Internal DC-DC Buck Regulators...");
-
-    // 1. Enable REG1 DC-DC (Core / Radio supply from VDD)
-    // When SoftDevice is active, use official SoftDevice API sd_power_dcdc_mode_set
-    uint32_t err = sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);
-    if (err == NRF_SUCCESS) {
-        LOG_PRINTLN("[POWER] REG1 DC-DC Enabled successfully via SoftDevice API.");
-    } else {
-        // Fallback directly to hardware register if SoftDevice call not accepted
-        NRF_POWER->DCDCEN = (POWER_DCDCEN_DCDCEN_Enabled << POWER_DCDCEN_DCDCEN_Pos);
-        LOG_PRINTLN("[POWER] REG1 DC-DC enabled via direct NRF_POWER->DCDCEN register.");
-    }
-
-    // 2. Enable REG0 DC-DC (High Voltage Mode when supplied from VDDH, e.g., USB / LiPo)
-#if defined(POWER_DCDCEN0_DCDCEN_Msk)
-    uint32_t err0 = sd_power_dcdc0_mode_set(NRF_POWER_DCDC_ENABLE);
-    if (err0 == NRF_SUCCESS) {
-        LOG_PRINTLN("[POWER] REG0 DC-DC (VDDH) Enabled successfully.");
-    } else {
-        NRF_POWER->DCDCEN0 = (POWER_DCDCEN0_DCDCEN_Enabled << POWER_DCDCEN0_DCDCEN_Pos);
-        LOG_PRINTLN("[POWER] REG0 DC-DC enabled via direct NRF_POWER->DCDCEN0 register.");
-    }
-#endif
-
-    // Verify Register Configuration
-    bool reg1_on = (NRF_POWER->DCDCEN & POWER_DCDCEN_DCDCEN_Msk) == 
-                   (POWER_DCDCEN_DCDCEN_Enabled << POWER_DCDCEN_DCDCEN_Pos);
-    LOG_PRINTF("[POWER] DCDCEN Register Status: 0x%08lX (REG1 DC-DC Active = %s)\r\n", 
-               (unsigned long)NRF_POWER->DCDCEN, reg1_on ? "YES" : "NO");
-    LOG_PRINTLN("[POWER] Active radio peak current reduced from ~14.8mA (LDO) to ~4.8mA (DC-DC)!");
 #endif
 }
 
@@ -133,6 +101,7 @@ static void on_ias_alert_level_write(uint16_t conn_hdl, BLECharacteristic* chr, 
         // High Alert: Synchronous Buzzer + LED for DEFAULT_ALERT_DURATION_MS at 2 Hz
         buzzer_led_trigger(DEFAULT_ALERT_DURATION_MS, DEFAULT_ALERT_FREQ_HZ, ALERT_LEVEL_HIGH);
     }
+    xTaskNotifyGive(s_tag_loop_task);
 
     // ARCHITECTURAL OPTIMIZATION:
     // Promptly request disconnection to immediately return to ultra-low-power advertising mode!
@@ -161,6 +130,7 @@ static void on_custom_alert_write(uint16_t conn_hdl, BLECharacteristic* chr, uin
     } else {
         buzzer_led_trigger(duration_ms, freq_hz, (level == 1) ? ALERT_LEVEL_MILD : ALERT_LEVEL_HIGH);
     }
+    xTaskNotifyGive(s_tag_loop_task);
 
     // Immediately disconnect to preserve battery
     LOG_PRINTLN("[GATT] Custom command executed. Triggering fast disconnect.");
@@ -174,6 +144,7 @@ static void on_custom_alert_write(uint16_t conn_hdl, BLECharacteristic* chr, uin
 static void connect_callback(uint16_t conn_hdl) {
     s_conn_handle = conn_hdl;
     s_conn_start_ms = millis();
+    xTaskNotifyGive(s_tag_loop_task);
 
     BLEConnection* conn = Bluefruit.Connection(conn_hdl);
     char peer_addr_str[18] = { 0 };
@@ -192,9 +163,9 @@ static void disconnect_callback(uint16_t conn_hdl, uint8_t reason) {
     LOG_PRINTF("[BLE] Central DISCONNECTED! ConnHandle=%d, Reason=0x%02X\r\n", conn_hdl, reason);
     s_conn_handle = BLE_CONN_HANDLE_INVALID;
     s_conn_start_ms = 0;
+    xTaskNotifyGive(s_tag_loop_task);
 
-    // Fast return to ultra-low-power 2Hz advertising mode
-    LOG_PRINTLN("[BLE] Resuming 2Hz (500ms) ultra-low-power beacon advertising.");
+    LOG_PRINTF("[BLE] Resuming beacon advertising at a %u ms interval.\r\n", BLE_ADV_INTERVAL_MS);
 }
 
 // ============================================================================
@@ -223,21 +194,15 @@ static void setup_advertising_packet(void) {
     Bluefruit.ScanResponse.addData(BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA, 
                                    &s_telemetry, sizeof(s_telemetry));
 
-    /**
-     * 5. Timing Parameters:
-     * Fast Interval = 800 (500ms), Slow Interval = 800 (500ms)
-     * Fast Timeout = 0 (Continuous advertising, never times out)
-     */
+    // 5. Use the same configured interval in fast and slow mode.
     Bluefruit.Advertising.setInterval(BLE_ADV_INTERVAL_UNITS, BLE_ADV_INTERVAL_UNITS);
     Bluefruit.Advertising.setFastTimeout(0);
 
-    // 6. Connectable Advertising Mode:
-    // Starts 2.0 Hz connectable advertising. Radio listens for 150us after each burst.
-    // Start advertising continuously
+    // 6. Start continuous connectable advertising.
     Bluefruit.Advertising.start(0);
 
-    LOG_PRINTF("[BLE] Advertising Started: Interval=%dms (2.0 Hz), TX Power=%d dBm\r\n",
-               BLE_ADV_INTERVAL_MS, BLE_TX_POWER_DBM);
+    LOG_PRINTF("[BLE] Advertising Started: Interval=%d ms, TX Power=%+d dBm\r\n",
+               BLE_ADV_INTERVAL_MS, Bluefruit.getTxPower());
     LOG_PRINTLN("[BLE] Primary Channels: 37 (2402 MHz), 38 (2426 MHz), 39 (2480 MHz)");
 }
 
@@ -247,18 +212,23 @@ static void setup_advertising_packet(void) {
 
 void ble_beacon_init(void) {
     LOG_PRINTLN("[BLE] Initializing Adafruit Bluefruit S140 SoftDevice Stack...");
+    s_tag_loop_task = xTaskGetCurrentTaskHandle();
 
     // Initialize Bluefruit with 1 Peripheral connection max, 0 Central connections
     Bluefruit.begin(1, 0);
-    Bluefruit.setTxPower(BLE_TX_POWER_DBM);
+    disable_dc_dc();
+    const uint32_t power_mode = sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
+    if (power_mode != NRF_SUCCESS) {
+        LOG_PRINTF("[POWER] Could not select System ON low-power mode: %lu\r\n", (unsigned long)power_mode);
+    }
+    if (!Bluefruit.setTxPower(BLE_TX_POWER_DBM)) {
+        LOG_PRINTF("[BLE] TX power setting rejected: %+d dBm\r\n", BLE_TX_POWER_DBM);
+    }
     Bluefruit.setName(DEVICE_NAME);
 
     // Set connection event callbacks
     Bluefruit.Periph.setConnectCallback(connect_callback);
     Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
-
-    // Enable hardware DC-DC buck converter to drastically reduce radio RX/TX current
-    configure_internal_power();
 
     // 1. Setup Standard Immediate Alert Service (UUID 0x1802)
     LOG_PRINTLN("[GATT] Setting up Immediate Alert Service (UUID 0x1802)...");
@@ -280,7 +250,7 @@ void ble_beacon_init(void) {
     s_custom_alert_char.setWriteCallback(on_custom_alert_write);
     s_custom_alert_char.begin();
 
-    // 3. Configure and start 2Hz connectable beacon advertising
+    // 3. Configure and start connectable beacon advertising.
     setup_advertising_packet();
 
     LOG_PRINTLN("[BLE] BLE Beacon & Downlink IAS Service Ready.");
@@ -314,6 +284,11 @@ void ble_beacon_process(void) {
 
 uint32_t ble_beacon_get_tx_count(void) {
     return s_tx_counter;
+}
+
+void ble_beacon_wait_for_activity(uint32_t timeout_ms) {
+    const TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
+    ulTaskNotifyTake(pdTRUE, max(TickType_t{1}, ticks));
 }
 
 bool ble_beacon_is_connected(void) {

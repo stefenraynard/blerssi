@@ -3,7 +3,7 @@
  * @brief Configuration settings for nRF52840 BLE Asset Tracking Tag Firmware.
  *
  * Configures advertising parameters, beacon IDs, GPIO pin mappings,
- * power management (DC-DC), and alert timing thresholds.
+ * and alert timing thresholds.
  */
 
 #pragma once
@@ -25,9 +25,9 @@
 /**
  * Radio Transmit Power (dBm)
  * nRF52840 supports: -40, -20, -16, -12, -8, -4, 0, +2, +3, +4, +5, +6, +7, +8 dBm
- * 0 dBm is optimal balance between range (15-25m indoors) and low power.
+ * The production tag uses +4 dBm.
  */
-#define BLE_TX_POWER_DBM              0
+#define BLE_TX_POWER_DBM              4
 
 /**
  * Primary Advertising Channels (Standard BLE Channels 37, 38, 39)
@@ -60,7 +60,7 @@
 #define BEACON_MINOR                  0x002A
 #endif
 
-// Calibrated RSSI measured at 1 meter distance (-59 dBm typical for 0 dBm TX)
+// Nominal iBeacon RSSI reference at 1 meter. Update only from a new measurement.
 #define BEACON_TX_POWER_1M            -59
 
 // Human-readable Device Name for Scan Response / GATT
@@ -73,10 +73,9 @@
 
 /**
  * LED Pin:
- * Default: PIN_LED1 (Built-in onboard LED on most nRF52840 boards)
- * Xiao BLE: PIN_LED1 is Red LED (P0.26).
- * Feather nRF52840: PIN_LED1 is Red LED (P1.15 / D13).
- * nRF52840-DK: P0.13 (LED1).
+ * Bare module: P0.20 (Arduino pin 28 in the Feather variant).
+ * Development-board targets set their Arduino pin number in platformio.ini.
+ * Feather Express: PIN_LED1 is the onboard red LED (P1.15 / Arduino pin 3).
  */
 #ifndef PIN_ALERT_LED
   #ifdef PIN_LED1
@@ -89,13 +88,14 @@
 /**
  * Active Buzzer Pin:
  * Connect to designated digital GPIO through a switching NPN transistor/MOSFET.
- * Default assigned to P0.10 / D2 (safe general-purpose digital output).
+ * Bare module: P0.17 (Arduino pin 29 in the Feather variant).
+ * Development-board targets set their Arduino pin number in platformio.ini.
  */
 #ifndef PIN_ALERT_BUZZER
   #ifdef D2
     #define PIN_ALERT_BUZZER          D2
   #else
-    #define PIN_ALERT_BUZZER          10    // P0.10
+    #define PIN_ALERT_BUZZER          10    // Arduino pin 10
   #endif
 #endif
 

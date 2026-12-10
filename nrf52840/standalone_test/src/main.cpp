@@ -10,7 +10,7 @@
  *
  * Verifies:
  *   1. Nordic SoftDevice S140 & BLE Stack functionality
- *   2. 2.0 Hz (500 ms) Beacon advertising on primary channels 37, 38, 39
+ *   2. BLE advertising every 3 seconds at +4 dBm on channels 37, 38, 39
  *   3. Raw advertising payload assembly (Apple iBeacon format)
  *   4. Internal supply voltage (VDD) measurement via SAADC
  *   5. USB-CDC / UART Serial communication and interactive diagnostic commands
@@ -140,7 +140,7 @@ static void print_power_and_channels(void) {
     Serial.println("\r\n--- [3] RF CHANNELS & TIMING ---");
     Serial.println(" Active Channels    : 37, 38, 39 (Standard Primary Advert Channels)");
     Serial.println(" Channel Frequencies: Ch 37 = 2402 MHz | Ch 38 = 2426 MHz | Ch 39 = 2480 MHz");
-    Serial.printf(" Advert Interval    : %u ms (2.00 Hz, %u units)\r\n", 
+    Serial.printf(" Advert Interval    : %u ms (%u units)\r\n",
                   STANDALONE_ADV_INTERVAL_MS, STANDALONE_ADV_INTERVAL_UNITS);
     Serial.printf(" Radio TX Power     : %+d dBm\r\n", Bluefruit.getTxPower());
 }
@@ -223,13 +223,21 @@ void setup() {
 
     print_banner();
 
-    // EXPLICIT REQUIREMENT: NO DC-DC ENABLED on standalone bare test!
-    // We intentionally force LDO mode to allow bare-chip operation without external inductors.
-    sd_power_dcdc_mode_set(NRF_POWER_DCDC_DISABLE);
-    NRF_POWER->DCDCEN = 0;
-
     // Initialize BLE Stack
     Bluefruit.begin(1, 0);
+
+    // Keep both stages in LDO mode on modules without external buck inductors.
+    const uint32_t reg1 = sd_power_dcdc_mode_set(NRF_POWER_DCDC_DISABLE);
+    if (reg1 != NRF_SUCCESS) {
+        Serial.printf("[POWER] Could not disable REG1 DC-DC: %lu\r\n", (unsigned long)reg1);
+    }
+#if defined(POWER_DCDCEN0_DCDCEN_Msk)
+    const uint32_t reg0 = sd_power_dcdc0_mode_set(NRF_POWER_DCDC_DISABLE);
+    if (reg0 != NRF_SUCCESS) {
+        Serial.printf("[POWER] Could not disable REG0 DC-DC: %lu\r\n", (unsigned long)reg0);
+    }
+#endif
+
     Bluefruit.setTxPower(STANDALONE_TX_POWER_DBM);
     Bluefruit.setName(STANDALONE_DEVICE_NAME);
 
@@ -251,7 +259,7 @@ void setup() {
     print_power_and_channels();
     print_packet_breakdown();
 
-    Serial.println("[READY] Standalone Beacon running at 2.0 Hz. Ready for RF scanner testing.\r\n");
+    Serial.printf("[READY] Standalone beacon advertising every %u ms.\r\n", STANDALONE_ADV_INTERVAL_MS);
     Serial.println("Type 'h' for interactive test commands.\r\n");
 }
 
@@ -261,13 +269,13 @@ void loop() {
     // Check for interactive user commands via Serial
     handle_interactive_terminal();
 
-    // Periodic Heartbeat Output (every 3 seconds)
-    if ((now - s_last_log_ms) >= 3000) {
+    // Report once per configured advertising interval.
+    if ((now - s_last_log_ms) >= STANDALONE_ADV_INTERVAL_MS) {
+        s_tx_heartbeat_count += (now - s_last_log_ms) / STANDALONE_ADV_INTERVAL_MS;
         s_last_log_ms = now;
-        s_tx_heartbeat_count += 6; // 6 bursts in 3 seconds at 2 Hz
 
         uint16_t vdd = read_internal_vdd_mv();
-        Serial.printf("[BENCH-MONITOR] Uptime: %06lus | VDD: %umV | Approx Bursts: %-6lu | Radio: 2.0Hz ACTIVE\r\n",
+        Serial.printf("[BENCH-MONITOR] Uptime: %06lus | VDD: %umV | Approx Bursts: %-6lu\r\n",
                       now / 1000, vdd, s_tx_heartbeat_count);
     }
 

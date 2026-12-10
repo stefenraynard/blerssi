@@ -3,8 +3,8 @@
  * @brief Main Application Firmware for nRF52840 Asset Tracking Tag.
  *
  * Implements:
- *   - 2Hz (500ms) ultra-low-power BLE beaconing on channels 37, 38, 39
- *   - Hardware DC-DC converter enablement (DCDCEN) for maximum radio efficiency
+ *   - Connectable BLE beaconing on channels 37, 38, 39 at the configured interval
+ *   - Internal LDO mode with both DC-DC stages disabled
  *   - Connectable GATT Immediate Alert Service (IAS 0x1802) for downlink buzzer/LED trigger
  *   - Non-blocking synchronous Buzzer and LED state machine (0% delay blocking)
  *   - Internal SAADC VDD battery monitoring
@@ -18,8 +18,9 @@
 #include "battery.h"
 #include "ble_beacon.h"
 
-// Telemetry logging interval (e.g. log battery & health every 5 seconds)
-#define TELEMETRY_LOG_INTERVAL_MS   5000
+static constexpr uint32_t TELEMETRY_INTERVAL_MS = 5000;
+static constexpr uint32_t ALERT_UPDATE_INTERVAL_MS = 5;
+static constexpr uint32_t INTERACTIVE_UPDATE_INTERVAL_MS = 20;
 
 static uint32_t s_last_telemetry_ms = 0;
 
@@ -31,9 +32,9 @@ static void print_boot_banner(void) {
     LOG_PRINTLN("=======================================================");
     LOG_PRINTF(" Device Name      : %s\r\n", DEVICE_NAME);
     LOG_PRINTF(" Target Platform  : Nordic nRF52840 (ARM Cortex-M4F @ 64MHz)\r\n");
-    LOG_PRINTF(" BLE Advertising  : 2.0 Hz (500 ms interval)\r\n");
+    LOG_PRINTF(" BLE Advertising  : %u ms interval\r\n", BLE_ADV_INTERVAL_MS);
     LOG_PRINTF(" Primary Channels : 37, 38, 39 (Standard BLE Advert Channels)\r\n");
-    LOG_PRINTF(" Radio TX Power   : %d dBm\r\n", BLE_TX_POWER_DBM);
+    LOG_PRINTF(" Radio TX Power   : %+d dBm\r\n", BLE_TX_POWER_DBM);
     LOG_PRINTF(" Beacon Format    : Apple iBeacon (0x004C)\r\n");
     LOG_PRINTF(" Proximity UUID   : FDA50693-A4E2-4FB1-AFCF-C6EB07647825\r\n");
     LOG_PRINTF(" Major / Minor    : 0x%04X (%u) / 0x%04X (%u)\r\n", 
@@ -98,6 +99,11 @@ static void handle_serial_commands(void) {
             LOG_PRINTLN("\r\n[SERIAL-CMD] Register Dump:");
             LOG_PRINTF(" - NRF_POWER->DCDCEN  : 0x%08lX (DC-DC Enabled = %s)\r\n", 
                        (unsigned long)NRF_POWER->DCDCEN, dcdc_en ? "YES" : "NO");
+#if defined(POWER_DCDCEN0_DCDCEN_Msk)
+            const bool dcdc0_en = (NRF_POWER->DCDCEN0 & POWER_DCDCEN0_DCDCEN_Msk) != 0;
+            LOG_PRINTF(" - NRF_POWER->DCDCEN0 : 0x%08lX (DC-DC Enabled = %s)\r\n",
+                       (unsigned long)NRF_POWER->DCDCEN0, dcdc0_en ? "YES" : "NO");
+#endif
             LOG_PRINTF(" - Alert State Active : %s\r\n", buzzer_led_is_active() ? "YES" : "NO");
             LOG_PRINTF(" - BLE Connected      : %s\r\n", ble_beacon_is_connected() ? "YES" : "NO");
             LOG_PRINTF(" - Estimated TX Bursts: %lu\r\n", ble_beacon_get_tx_count());
@@ -124,10 +130,11 @@ static void handle_serial_commands(void) {
 void setup() {
     // 1. Initialize Serial Port
     Serial.begin(SERIAL_BAUD_RATE);
-    // Short wait for USB serial CDC if connected (times out cleanly if running standalone on battery)
-    uint32_t serial_timeout = millis() + 2000;
-    while (!Serial && millis() < serial_timeout) {
-        yield();
+    // Allow USB serial time to enumerate when a cable is powering VBUS.
+    const uint32_t serial_start_ms = millis();
+    while ((NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) &&
+           !Serial && millis() - serial_start_ms < 2000) {
+        delay(10);
     }
 
     // 2. Display startup banner
@@ -143,12 +150,13 @@ void setup() {
     uint8_t initial_batt_pct = battery_mv_to_percent(initial_batt_mv);
     LOG_PRINTF("[SYS] Initial Battery: %u mV (~%u%%)\r\n", initial_batt_mv, initial_batt_pct);
 
-    // 5. Initialize BLE Beacon Stack with DC-DC and Downlink IAS
+    // 5. Initialize BLE, select LDO mode, and register the alert services.
     ble_beacon_init();
     print_device_identity();
 
     // Push initial telemetry to advertising scan response
     ble_beacon_update_telemetry(initial_batt_mv, initial_batt_pct);
+    s_last_telemetry_ms = millis();
 
     LOG_PRINTLN("[SYS] System Initialization Complete. Entering ultra-low-power beacon loop.\r\n");
 }
@@ -166,7 +174,7 @@ void loop() {
     handle_serial_commands();
 
     // 4. Periodic Telemetry Refresh and Heartbeat Log
-    if ((now - s_last_telemetry_ms) >= TELEMETRY_LOG_INTERVAL_MS) {
+    if ((now - s_last_telemetry_ms) >= TELEMETRY_INTERVAL_MS) {
         s_last_telemetry_ms = now;
 
         uint16_t batt_mv = battery_read_mv();
@@ -180,11 +188,16 @@ void loop() {
                    ble_beacon_get_tx_count());
     }
 
-    // 5. Power optimization:
-    // When no alert is active and no Central is connected, yield CPU to FreeRTOS idle task
-    // which automatically executes __WFE() / sd_app_evt_wait() to sleep the Cortex-M4F core.
-    if (!buzzer_led_is_active() && !ble_beacon_is_connected()) {
-        // Sleep until next FreeRTOS tick or BLE event
-        yield();
+    // Block the loop so FreeRTOS can enter tickless idle while SoftDevice advertises.
+    const uint32_t telemetry_elapsed_ms = millis() - s_last_telemetry_ms;
+    if (telemetry_elapsed_ms >= TELEMETRY_INTERVAL_MS) {
+        return;
     }
+    uint32_t wait_ms = TELEMETRY_INTERVAL_MS - telemetry_elapsed_ms;
+    if (buzzer_led_is_active()) {
+        wait_ms = min(wait_ms, ALERT_UPDATE_INTERVAL_MS);
+    } else if (ble_beacon_is_connected() || Serial) {
+        wait_ms = min(wait_ms, INTERACTIVE_UPDATE_INTERVAL_MS);
+    }
+    ble_beacon_wait_for_activity(wait_ms);
 }

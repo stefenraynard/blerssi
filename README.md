@@ -1,7 +1,7 @@
 # BLE-RSSI Indoor Asset Tracking System
 
 A full-stack, enterprise-grade Indoor Asset Tracking system utilizing:
-- **Asset Tag**: **nRF52840** module transmitting at 2Hz with internal DC-DC converter enabled, GATT Immediate Alert Service (IAS) downlink for synchronized buzzer/LED tracking, and an isolated standalone bare-module test program.
+- **Asset Tag**: **nRF52840** module advertising every 3 seconds in internal LDO mode, with GATT Immediate Alert Service (IAS) for the buzzer and LED and a standalone bare-module test program.
 - **Anchor Network**: **3x ESP32-C3** Devkits deployed at the room corners.
   - **2 Secondary Anchors**: Continuous NimBLE scanning -> ultra-low-latency ESP-NOW transmission to the Main Anchor.
   - **1 Main Anchor**: Local BLE scanning + ESP-NOW packet reception + multi-anchor window aggregation -> single consolidated MQTT publishing stream.
@@ -28,7 +28,7 @@ blerssi/
 ├── nrf52840/                           # nRF52840 Asset Tag Suite
 │   ├── tag_firmware/                   # Production Tag Firmware
 │   │   ├── include/                    # config.h, ble_beacon.h, buzzer_led.h, battery.h
-│   │   └── src/                        # DC-DC enabled, 2Hz beacon, IAS buzzer alert
+│   │   └── src/                        # LDO mode, 3-second beacon, IAS buzzer alert
 │   ├── standalone_test/                # Bare-Module Standalone Test Bench
 │   │   └── src/main.cpp                # Safe LDO mode, NO DC-DC/Buzzer/LED, legible logs
 │   └── README.md                       # nRF52840 architecture & down-link analysis
@@ -53,12 +53,12 @@ blerssi/
 Since your nRF52840 is on hand and the other components are in transit, you can immediately inspect and bench-test the nRF52840 using the standalone test program:
 
 ### A. Standalone Test Firmware (`nrf52840/standalone_test`)
-- **Safe LDO Operation**: Disables the switching DC-DC regulator, making it 100% safe to flash onto bare modules that may not have external inductors soldered.
+- **LDO Operation**: Disables both internal DC-DC stages so the firmware can run on modules without external buck inductors.
 - **No Peripherals Required**: Runs without external buzzers, LEDs, or resistor dividers.
 - **Human-Readable Serial Output (115200 baud)**:
   - Live ASCII boot banner and chip hardware ID.
   - Active advertising channels: `37 (2402 MHz), 38 (2426 MHz), 39 (2480 MHz)`.
-  - Advertising interval: `500 ms (2.0 Hz)`.
+  - Advertising interval: `3000 ms` at `+4 dBm`.
   - Battery voltage measured directly via internal SAADC VDD sensing.
   - Interactive UART diagnostic shell (press `b` for battery, `p` for packet decode, `c` for channel info).
 
@@ -68,8 +68,8 @@ pio run -e nrf52840_standalone_test
 ```
 
 ### B. Production Tag Firmware (`nrf52840/tag_firmware`)
-- Enables `NRF_POWER->DCDCEN` to reduce peak transmit radio current from ~14.8 mA to ~4.8 mA (>67% reduction).
-- Advertises at 2.0 Hz (500 ms interval).
+- Disables both internal DC-DC stages and runs in LDO mode.
+- Advertises every `3000 ms` at `+4 dBm` and uses System ON low-power idle between radio events.
 - Implements the **Immediate Alert Service (IAS 0x1802)** and **Find Me Profile**: allows an app or gateway to connect briefly, write to characteristic `0x2A06`, trigger the buzzer and LED for the requested duration, and immediately disconnect back to ultra-low-power mode.
 
 ---

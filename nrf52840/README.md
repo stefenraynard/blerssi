@@ -63,7 +63,7 @@ The firmware deploys an elegant **Hybrid Connectable Beacon with Fast-Disconnect
 |       v                                                                                 |
 |  Carries full Apple iBeacon payload (UUID, Major, Minor, Calibrated RSSI).             |
 |  Gateways & mobile scanners track location via RSSI WITHOUT CONNECTING.                 |
-|  MCU enters __WFE() System ON Idle Sleep for 500 ms (2.0 Hz rate). Current: ~18 uA      |
+|  The configured advertising interval is 3000 ms.                                       |
 +-----------------------------------------------------------------------------------------+
                                         |
                  [Downlink Alert Triggered by User / Gateway]
@@ -78,53 +78,27 @@ The firmware deploys an elegant **Hybrid Connectable Beacon with Fast-Disconnect
 |  4. Tag catches GATT write, arms non-blocking Buzzer/LED state machine for 5-10s.      |
 |  5. FAST DISCONNECT: Tag issues Bluefruit.disconnect() immediately (<50ms connection). |
 |  6. INACTIVITY WATCHDOG: If Central hangs, auto-disconnect after 6.0 seconds.           |
-|  7. Tag returns immediately to ultra-low-power 2.0 Hz beaconing while buzzing!          |
+|  7. The tag resumes advertising while the alert runs.                                   |
 +-----------------------------------------------------------------------------------------+
 ```
 
 ---
 
-## 3. Power Optimization: Hardware DC-DC Converter (DCDCEN)
+## 3. Power Supply Configuration
 
-The nRF52840 contains two internal power supply architectures:
-1. **Internal Low Drop-Out (LDO) Regulator**: Dissipates excess voltage as heat ($P = (V_{\text{in}} - V_{\text{out}}) \times I$).
-2. **Internal Switching DC-DC Buck Converter**: Steps down voltage efficiently using high-frequency switching and external LC inductors.
+The production tag and standalone test run in internal LDO mode. After Bluefruit starts SoftDevice S140, firmware disables the REG1 and REG0 DC-DC stages through the SoftDevice power API. The production tag’s `d` serial command reports both `DCDCEN` and `DCDCEN0`.
 
-```text
-Peak TX Current Comparison at 0 dBm (VDD = 3.0V):
-LDO Mode   : [==============================] ~14.8 mA
-DC-DC Mode : [==========]                    ~4.8 mA  (>67% Current Reduction!)
-```
-
-### Battery Longevity Impact
-A standard CR2032 coin cell has an internal series resistance ($R_{\text{int}}$) of $15 - 40\,\Omega$.
-- At $14.8\,\text{mA}$, the internal IR voltage drop is $\Delta V = 14.8\,\text{mA} \times 30\,\Omega = 0.44\,\text{V}$, causing premature brownout resets.
-- At $4.8\,\text{mA}$, the voltage drop is only $0.14\,\text{V}$, preserving cell voltage and extracting $>90\%$ of chemical capacity.
-
-### Register & SoftDevice Implementation
-When Nordic SoftDevice S140 is running, direct register writes to `NRF_POWER->DCDCEN` are mediated by the SoftDevice supervisor. The firmware implements a dual-tier initialization:
-```cpp
-// 1. SoftDevice Official API
-uint32_t err = sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);
-if (err != NRF_SUCCESS) {
-    // 2. Direct Hardware Fallback
-    NRF_POWER->DCDCEN = (POWER_DCDCEN_DCDCEN_Enabled << POWER_DCDCEN_DCDCEN_Pos);
-}
-
-// Enable REG0 DC-DC for High Voltage Mode (if powered from USB or LiPo)
-#if defined(POWER_DCDCEN0_DCDCEN_Msk)
-sd_power_dcdc0_mode_set(NRF_POWER_DCDC_ENABLE);
-#endif
-```
+The production tag selects System ON low-power mode. Between application events, its loop blocks so FreeRTOS can enter tickless idle while SoftDevice schedules connectable advertising. BLE connection and alert callbacks wake the loop, and battery telemetry refreshes every five seconds.
 
 ---
 
 ## 4. RF Advertising & Beacon Payload Specification
 
 ### 4.1 Timing Parameters
-- **Advertising Interval**: $500\,\text{ms}$ ($2.0\,\text{Hz}$).
+- **Advertising Interval**: $3000\,\text{ms}$.
 - **BLE Interval Unit**: $0.625\,\text{ms}$.
-$$\text{Interval Units} = \frac{500\,\text{ms}}{0.625\,\text{ms}} = 800 \quad (\texttt{0x0320})$$
+$$\text{Interval Units} = \frac{3000\,\text{ms}}{0.625\,\text{ms}} = 4800 \quad (\texttt{0x12C0})$$
+- **Production Tag TX Power**: `+4 dBm`.
 - **Channel Mask**: Channels 37, 38, and 39 enabled (`BLE_GAP_ADV_CH_ALL = 0x07`).
 
 ### 4.2 Raw Advertising Packet Breakdown (30 Bytes)
@@ -212,7 +186,7 @@ The firmware powers ON the SAADC, samples in $10\,\mu\text{s}$, and powers it OF
 ## 7. Standalone Bare-Module Test Bench (`standalone_test`)
 
 Designed for immediate bench verification when plugged into a PC via USB:
-1. **NO DC-DC Enabled**: SoftDevice runs in internal LDO mode. Guarantees safe operation on bare breakout boards or custom modules lacking external LC filter components.
+1. **LDO Mode**. Both DC-DC stages are disabled. The test advertises every 3 seconds at `+4 dBm`.
 2. **NO Buzzer / NO LED**: Zero external GPIO dependency.
 3. **Comprehensive Serial Diagnostics**:
    - MCU Hardware Chip ID & Silicon Flash/RAM size
@@ -233,14 +207,14 @@ Designed for immediate bench verification when plugged into a PC via USB:
 
 | Inspection Item | Code Location | Configured Value | Verification Outcome |
 | :--- | :--- | :--- | :--- |
-| **DC-DC Enablement** | `ble_beacon.cpp:L70-L88` | `sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE)` + `NRF_POWER->DCDCEN` | **PASS**: Configures both REG1 and REG0 buck regulators; falls back to direct register. |
-| **Advertising Rate** | `config.h:L22` | `800` units $\times 0.625\,\text{ms} = 500\,\text{ms}$ | **PASS**: Exactly $2.0\,\text{Hz}$ rate. |
+| **Power Mode** | `tag_firmware/src/ble_beacon.cpp` | `NRF_POWER_DCDC_DISABLE` | Disables REG1 and REG0 DC-DC through the SoftDevice API. |
+| **Advertising Interval** | `tag_firmware/include/config.h` | `4800` units $\times 0.625\,\text{ms} = 3000\,\text{ms}$ | Uses the same interval in fast and slow mode. |
 | **Channel Mask** | `ble_beacon.cpp:L160` | Channels 37, 38, 39 | **PASS**: All 3 primary channels active. |
 | **iBeacon Payload** | `ble_beacon.cpp:L40` | Apple `0x004C`, Type `0x0215`, UUID, Major `1`, Minor `42` | **PASS**: Fully compliant with Apple iBeacon specification. |
 | **Downlink IAS GATT** | `ble_beacon.cpp:L98-L140` | UUID `0x1802` / `0x2A06`, Write-No-Resp | **PASS**: SIG-compliant Immediate Alert Service + auto-disconnect. |
 | **Watchdog Guard** | `ble_beacon.cpp:L220` | `BLE_CONN_TIMEOUT_MS = 6000` | **PASS**: Disconnects zombie connections after 6 seconds. |
 | **Buzzer Non-blocking**| `buzzer_led.cpp:L78-L105` | Timestamp diff `(now - lastToggleMs)` | **PASS**: Zero `delay()` calls; SoftDevice and FreeRTOS run jitter-free. |
-| **Bare Test Isolation**| `standalone_test/src/main.cpp:L160`| `sd_power_dcdc_mode_set(NRF_POWER_DCDC_DISABLE)` | **PASS**: LDO mode enforced, zero peripheral requirements. |
+| **Bare Test Isolation** | `standalone_test/src/main.cpp` | `NRF_POWER_DCDC_DISABLE` | Uses LDO mode and requires no external alert hardware. |
 
 ---
 
