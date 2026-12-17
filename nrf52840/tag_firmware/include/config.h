@@ -55,7 +55,7 @@
 #define BEACON_MAJOR                  0x0001
 #endif
 
-// Minor: Unique Tag Identifier (0x002A = Tag #42)
+// Minor: Unique tag number within the site. The default build is tag 42.
 #ifndef BEACON_MINOR
 #define BEACON_MINOR                  0x002A
 #endif
@@ -63,8 +63,8 @@
 // Nominal iBeacon RSSI reference at 1 meter. Update only from a new measurement.
 #define BEACON_TX_POWER_1M            -59
 
-// Human-readable Device Name for Scan Response / GATT
-#define DEVICE_NAME                   "nRF52-TAG-42"
+// Use the same tag number in the device name and iBeacon minor.
+#define DEVICE_NAME_PREFIX            "nRF52-TAG-"
 #define FIRMWARE_VERSION              "v1.2.0"
 
 // ============================================================================
@@ -99,11 +99,16 @@
   #endif
 #endif
 
-// Logic level for active alert (Active HIGH for standard transistor driver)
+// Alert polarity. Active high is the default for a low-side transistor driver.
 #define LED_ACTIVE_LEVEL              HIGH
 #define LED_INACTIVE_LEVEL            LOW
-#define BUZZER_ACTIVE_LEVEL           HIGH
-#define BUZZER_INACTIVE_LEVEL         LOW
+#ifdef BUZZER_ACTIVE_LOW
+  #define BUZZER_ACTIVE_LEVEL         LOW
+  #define BUZZER_INACTIVE_LEVEL       HIGH
+#else
+  #define BUZZER_ACTIVE_LEVEL         HIGH
+  #define BUZZER_INACTIVE_LEVEL       LOW
+#endif
 
 // ============================================================================
 // 4. ALERT STATE MACHINE TIMINGS

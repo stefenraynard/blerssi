@@ -31,11 +31,23 @@
 // channel the main anchor is not listening on and ESP-NOW packets are lost.
 // Verify with: netsh wlan show interfaces  ->  "Channel"
 #ifndef CONFIG_WIFI_CHANNEL
-#define CONFIG_WIFI_CHANNEL         1
+#define CONFIG_WIFI_CHANNEL         6
+#endif
+
+// Regulatory domain.
+//
+// INFORMATIONAL ONLY - no override is applied at runtime. The ESP-IDF default
+// domain is {.cc="CN", .schan=1, .nchan=13, .policy=AUTO}, which already
+// permits channel 13. esp_wifi_set_country_code() is rejected with
+// ESP_ERR_INVALID_ARG on the installed IDF build and stores the setting in
+// NVS on every boot, so it is deliberately not called; the anchors log the
+// active domain and warn if CONFIG_WIFI_CHANNEL falls outside it.
+#ifndef CONFIG_WIFI_COUNTRY
+#define CONFIG_WIFI_COUNTRY         "ID"   // Indonesia: channels 1-13
 #endif
 
 #ifndef CONFIG_MAIN_ANCHOR_MAC
-#define CONFIG_MAIN_ANCHOR_MAC      {0x20, 0x50, 0x0D, 0xE6, 0x98, 0xFC}
+#define CONFIG_MAIN_ANCHOR_MAC      {0x20, 0x50, 0x0D, 0x07, 0xB7, 0x44}
 #endif
 
 // Broadcast MAC address for ESP-NOW pairing / discovery

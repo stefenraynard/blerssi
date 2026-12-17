@@ -46,6 +46,6 @@ void buzzer_led_update(void);
 bool buzzer_led_is_active(void);
 
 /**
- * @brief Short hardware self-test chirp (100ms) on boot.
+ * @brief Brief LED-only self-test on boot.
  */
 void buzzer_led_self_test(void);

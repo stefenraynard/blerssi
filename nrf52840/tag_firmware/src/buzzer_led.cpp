@@ -43,11 +43,10 @@ static void set_hardware_outputs(bool state, AlertLevel level) {
 }
 
 void buzzer_led_init(void) {
+    // Set the output latches before enabling the drivers to avoid a startup pulse.
+    set_hardware_outputs(false, ALERT_LEVEL_NONE);
     pinMode(PIN_ALERT_LED, OUTPUT);
     pinMode(PIN_ALERT_BUZZER, OUTPUT);
-
-    // Ensure strictly inactive at startup
-    set_hardware_outputs(false, ALERT_LEVEL_NONE);
 
     LOG_PRINTF("[ALERT] GPIO Initialized: LED Pin=%d, Buzzer Pin=%d\r\n", 
                PIN_ALERT_LED, PIN_ALERT_BUZZER);
@@ -124,8 +123,8 @@ bool buzzer_led_is_active(void) {
 }
 
 void buzzer_led_self_test(void) {
-    LOG_PRINTLN("[ALERT] Performing boot self-test (100ms beep/blink)...");
-    set_hardware_outputs(true, ALERT_LEVEL_HIGH);
+    LOG_PRINTLN("[ALERT] Performing LED boot self-test (100 ms)...");
+    set_hardware_outputs(true, ALERT_LEVEL_MILD);
     delay(100); // Startup only before BLE stack begins
     set_hardware_outputs(false, ALERT_LEVEL_NONE);
     LOG_PRINTLN("[ALERT] Boot self-test complete.");

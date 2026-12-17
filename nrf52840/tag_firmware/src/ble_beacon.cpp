@@ -14,20 +14,9 @@
 static BLEService s_ias_service(UUID16_SVC_IMMEDIATE_ALERT);
 static BLECharacteristic s_alert_level_char(UUID16_CHR_ALERT_LEVEL);
 
-// 2. Custom Asset Tracking Control Service - 128-bit UUID
-// 0000FD20-0000-1000-8000-00805F9B34FB
-const uint8_t CUSTOM_ALERT_SVC_UUID[16] = {
-    0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80,
-    0x00, 0x10, 0x20, 0xFD, 0x00, 0x00, 0x00, 0x00
-};
-// Characteristic UUID 0xFD21: Alert Duration & Frequency Control
-const uint8_t CUSTOM_ALERT_CHAR_UUID[16] = {
-    0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80,
-    0x00, 0x10, 0x21, 0xFD, 0x00, 0x00, 0x00, 0x00
-};
-
-static BLEService s_custom_svc(CUSTOM_ALERT_SVC_UUID);
-static BLECharacteristic s_custom_alert_char(CUSTOM_ALERT_CHAR_UUID);
+// 2. Asset Tracking Control Service. Match the gateway's Bluetooth-base UUIDs.
+static BLEService s_custom_svc(uint16_t{0xFD20});
+static BLECharacteristic s_custom_alert_char(uint16_t{0xFD21});
 
 // Beacon instance
 static uint8_t s_beacon_uuid[16] = BEACON_UUID;
@@ -224,7 +213,9 @@ void ble_beacon_init(void) {
     if (!Bluefruit.setTxPower(BLE_TX_POWER_DBM)) {
         LOG_PRINTF("[BLE] TX power setting rejected: %+d dBm\r\n", BLE_TX_POWER_DBM);
     }
-    Bluefruit.setName(DEVICE_NAME);
+    char device_name[sizeof(DEVICE_NAME_PREFIX) + 5]; // Decimal uint16_t is at most 5 digits.
+    snprintf(device_name, sizeof(device_name), DEVICE_NAME_PREFIX "%u", (unsigned)BEACON_MINOR);
+    Bluefruit.setName(device_name);
 
     // Set connection event callbacks
     Bluefruit.Periph.setConnectCallback(connect_callback);
@@ -242,13 +233,20 @@ void ble_beacon_init(void) {
 
     // 2. Setup Custom Alert Control Service (UUID 0xFD20)
     LOG_PRINTLN("[GATT] Setting up Custom Alert Control Service (UUID 0xFD20)...");
-    s_custom_svc.begin();
-
-    s_custom_alert_char.setProperties(CHR_PROPS_WRITE_WO_RESP | CHR_PROPS_WRITE);
-    s_custom_alert_char.setPermission(SECMODE_OPEN, SECMODE_OPEN);
-    s_custom_alert_char.setFixedLen(3); // [Level, Duration_sec, Freq_Hz]
-    s_custom_alert_char.setWriteCallback(on_custom_alert_write);
-    s_custom_alert_char.begin();
+    const err_t service_status = s_custom_svc.begin();
+    if (service_status == NRF_SUCCESS) {
+        s_custom_alert_char.setProperties(CHR_PROPS_WRITE_WO_RESP | CHR_PROPS_WRITE);
+        s_custom_alert_char.setPermission(SECMODE_OPEN, SECMODE_OPEN);
+        s_custom_alert_char.setFixedLen(3); // [Level, Duration_sec, Freq_Hz]
+        s_custom_alert_char.setWriteCallback(on_custom_alert_write);
+        const err_t characteristic_status = s_custom_alert_char.begin();
+        if (characteristic_status != NRF_SUCCESS) {
+            LOG_PRINTF("[GATT] Could not register alert characteristic FD21: %lu\r\n",
+                       (unsigned long)characteristic_status);
+        }
+    } else {
+        LOG_PRINTF("[GATT] Could not register alert service FD20: %lu\r\n", (unsigned long)service_status);
+    }
 
     // 3. Configure and start connectable beacon advertising.
     setup_advertising_packet();

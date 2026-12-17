@@ -136,9 +136,9 @@ When an active scanner probes the tag, the tag transmits:
 ## 5. Non-Blocking Buzzer and LED Driver
 
 ### 5.1 Hardware Interface
-- **Bare module alert wiring**: LED on `P0.20`, active buzzer driver on `P0.17`. Both outputs are active high.
+- **Bare module alert wiring**. The LED is active high on `P0.20`. The buzzer’s positive lead goes to VCC and its negative lead goes to `P0.17`, so the bare build drives `P0.17` high at idle and low during the on portion of an alert.
 - **Development board wiring**: The Feather, XIAO, and DK targets use their board-specific alert pins. Use the bare-module target only when `P0.20` and `P0.17` are free. The Feather Express and DK connect these pins to onboard flash.
-  - Designed for a 3V active buzzer driven via an NPN transistor (2N2222 / 2N3904) or N-channel MOSFET (BSS138) with a flyback diode.
+  - Check the buzzer’s current against the GPIO’s standard-drive sink rating. An NPN or N-channel MOSFET low-side driver requires active-high firmware polarity.
 
 ### 5.2 State Machine
 The state machine operates completely non-blocking without any calls to `delay()`, ensuring the SoftDevice radio ISRs and FreeRTOS scheduler are never starved:
@@ -226,11 +226,15 @@ Designed for immediate bench verification when plugged into a PC via USB:
 - **Nordic Semiconductor nRF52840-DK** (`tag_nordic_nrf52840_dk`)
 
 ### Build Production Tag Firmware
+
+Use a different iBeacon minor for each tag in the same site. The default bare build is `ibeacon-0001-002A` (`nRF52-TAG-42`). The second bare build is `ibeacon-0001-002B` (`nRF52-TAG-43`).
 ```bash
 # Build the bare-module alert tag (P0.20 LED, P0.17 buzzer, LDO mode)
 pio run -e nrf52840_tag_bare
+pio run -e nrf52840_tag_bare_43
 # From the standalone nrf52840 PlatformIO project:
 pio run -d nrf52840 -e tag_bare_nrf52840
+pio run -d nrf52840 -e tag_bare_nrf52840_43
 
 # Build for Adafruit Feather nRF52840
 pio run -d nrf52840 -e tag_feather_nrf52840

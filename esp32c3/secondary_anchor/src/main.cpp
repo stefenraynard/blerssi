@@ -16,6 +16,7 @@
 #include <esp_idf_version.h>
 #include <esp_system.h>
 #include <NimBLEDevice.h>
+#include <soc/rtc_cntl_reg.h>
 #include "AnchorProtocol.h"
 
 // =============================================================================
@@ -248,6 +249,24 @@ void initWiFiEspNow() {
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
 
+    // Channel legality. The ESP-IDF default domain {.cc="CN", schan=1,
+    // nchan=13} already permits channel 13, so no override is needed (and
+    // esp_wifi_set_country_code() returns ESP_ERR_INVALID_ARG on this IDF
+    // build). Read the active domain back and warn if the channel is outside
+    // it, because that is the failure mode that silently kills ESP-NOW.
+    wifi_country_t domain = {};
+    if (esp_wifi_get_country(&domain) == ESP_OK) {
+        const int firstChannel = domain.schan;
+        const int lastChannel  = domain.schan + domain.nchan - 1;
+        Serial.printf("[WIFI] Regulatory domain %c%c, channels %d-%d\n",
+                      domain.cc[0], domain.cc[1], firstChannel, lastChannel);
+        if (CONFIG_WIFI_CHANNEL < firstChannel || CONFIG_WIFI_CHANNEL > lastChannel) {
+            Serial.printf("[WIFI] WARNING: channel %d is outside %d-%d; ESP-NOW "
+                          "packets will not be transmitted.\n",
+                          CONFIG_WIFI_CHANNEL, firstChannel, lastChannel);
+        }
+    }
+
     // Lock Wi-Fi radio to configured channel (critical for ESP-NOW)
     esp_wifi_set_promiscuous(true);
     esp_err_t chanErr = esp_wifi_set_channel(CONFIG_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
@@ -256,7 +275,8 @@ void initWiFiEspNow() {
     if (chanErr == ESP_OK) {
         Serial.printf("[WIFI] Operating Channel locked to %d\n", CONFIG_WIFI_CHANNEL);
     } else {
-        Serial.printf("[WIFI] Failed to set channel: 0x%X\n", chanErr);
+        Serial.printf("[WIFI] Failed to set channel %d: %s (0x%X)\n",
+                      CONFIG_WIFI_CHANNEL, esp_err_to_name(chanErr), chanErr);
     }
 
     uint8_t baseMac[6];
@@ -348,6 +368,12 @@ void setup() {
     Serial.printf("  %s v%s\n", FIRMWARE_NAME, FIRMWARE_VERSION);
     Serial.printf("  Configured as Anchor ID: %d\n", CURRENT_ANCHOR_ID);
     Serial.println(F("=================================================="));
+    const esp_reset_reason_t resetReason = esp_reset_reason();
+    const bool brownoutEnabled = (READ_PERI_REG(RTC_CNTL_BROWN_OUT_REG) & RTC_CNTL_BROWN_OUT_ENA) != 0;
+    Serial.printf("[BOOT] Reset reason: %d%s | Brownout detector: %s\n",
+                  static_cast<int>(resetReason),
+                  resetReason == ESP_RST_BROWNOUT ? " (BROWNOUT)" : "",
+                  brownoutEnabled ? "enabled" : "disabled");
 
     // Initialize Target Filters
     mac_to_string(TARGET_MAC_RAW, TARGET_MAC_STR, sizeof(TARGET_MAC_STR));

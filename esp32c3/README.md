@@ -2,6 +2,15 @@
 
 Production-ready, high-performance firmware suite for multi-anchor asset tracking using ESP32-C3 microcontrollers and an nRF52840 BLE tag.
 
+> **Hardware note (verified 2026-12-10).** The directory and the MQTT client ID
+> still say "C3", but the anchors actually installed are **classic ESP32**
+> modules: `esptool.py --port COM12 flash_id` reports
+> `ESP32-D0WD-V3 (revision v3.1)`, 240 MHz dual core, 4 MB flash, MAC
+> `20:50:0D:E6:98:FC`. Both `platformio.ini` files therefore target
+> `esp32doit-devkit-v1`. Selecting an `esp32-c3-*` board fails at upload time
+> with `This chip is ESP32, not ESP32-C3`, and a C3 image cannot boot on
+> Xtensa silicon.
+
 ---
 
 ## 1. System Architecture
@@ -72,16 +81,18 @@ The ESP32-C3 has a **single 2.4 GHz physical radio** shared between Wi-Fi and Bl
 ### Channel Alignment Procedure
 1. Flash and power up the **Main Anchor**.
 2. Open its serial monitor (`pio device monitor -e main_anchor` at 115200 baud).
-3. The Main Anchor will log its Wi-Fi connection and AP channel:
+3. The Main Anchor will log its Wi-Fi connection, AP channel and the active regulatory domain:
    ```
+   [WIFI] Regulatory domain CN, channels 1-13, policy 0
+   [WIFI] Target SSID 'WIFI 2' | channel 6 | TX 8 | CPU 80 MHz
    [WIFI] Connected! IP: 192.168.1.150 | AP Operating Channel: 6
    ```
-4. If your router is on Channel 6, set `CONFIG_WIFI_CHANNEL 6` in `esp32c3/common/AnchorProtocol.h` (or pass `-D CONFIG_WIFI_CHANNEL=6` in `platformio.ini`), then flash the Secondary Anchors.
+4. Set `CONFIG_WIFI_CHANNEL` in `esp32c3/common/AnchorProtocol.h` to the AP channel, then reflash the secondary anchors. The current configuration uses channel 6. The anchors log the active regulatory domain and warn if the configured channel falls outside it.
 5. If the Main Anchor's connected AP channel differs from `CONFIG_WIFI_CHANNEL`, the Main Anchor will print a prominent alert:
    ```
    ****************************************************************
    [CHANNEL NOTICE] Router AP is operating on Wi-Fi Channel 6,
-                    while CONFIG_WIFI_CHANNEL is set to 1.
+                    while CONFIG_WIFI_CHANNEL is set to 13.
                     Secondary Anchors MUST be set to Channel 6!
    ****************************************************************
    ```

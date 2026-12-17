@@ -2,7 +2,7 @@
 
 A full-stack, enterprise-grade Indoor Asset Tracking system utilizing:
 - **Asset Tag**: **nRF52840** module advertising every 3 seconds in internal LDO mode, with GATT Immediate Alert Service (IAS) for the buzzer and LED and a standalone bare-module test program.
-- **Anchor Network**: **3x ESP32-C3** Devkits deployed at the room corners.
+- **Anchor Network**: **3x ESP32 (D0WD-V3) Devkits** deployed at the room corners. (The `esp32c3/` directory and `ESP32C3_*` MQTT client IDs are legacy names; the installed modules are classic ESP32, 240 MHz dual core, 4 MB flash.)
   - **2 Secondary Anchors**: Continuous NimBLE scanning -> ultra-low-latency ESP-NOW transmission to the Main Anchor.
   - **1 Main Anchor**: Local BLE scanning + ESP-NOW packet reception + multi-anchor window aggregation -> single consolidated MQTT publishing stream.
 - **Centralized Trilateration & Filtering Engine**: **Python Docker container** running:
@@ -99,7 +99,7 @@ pio run -e nrf52840_standalone_test
 ### Three-anchor bench test
 
 - Flash all three anchors together when changing the shared ESP-NOW packet version. Flash `main_anchor` to COM15, `secondary_anchor_2` to COM12, and `secondary_anchor_3` to COM16 using the root PlatformIO project for these ESP32 boards.
-- Both secondaries send to the main anchor at `CC:7B:5C:99:0F:A4` on channel 6. Check the main anchor's serial output for its current Wi-Fi channel and MQTT connection.
+- Both secondaries send to the main anchor at `20:50:0D:07:B7:44` on channel 6 with the current configuration. Check the main anchor's serial output for its current Wi-Fi channel and MQTT connection.
 - Power the tag and check for all three anchor IDs across its MQTT RSSI messages. The Docker service requires fresh observations from three configured anchors within the aggregation window before publishing a position.
 - The Compose defaults describe a placeholder triangle. For calibration, set `ANCHORS_JSON` in `docker_trilateration/.env` to the measured coordinates and per-anchor RSSI parameters. Assign each physical tag a unique iBeacon major/minor pair under the configured proximity UUID.
 

@@ -15,10 +15,13 @@
 #include <esp_now.h>
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
+#include <esp_system.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
+#include <atomic>
 #include <mutex>
+#include <soc/rtc_cntl_reg.h>   // RTC_CNTL_BROWN_OUT_* (last-resort override)
 #include "AnchorProtocol.h"
 
 #if __has_include("local_config.h")
@@ -68,7 +71,15 @@
 // Must stay well below WATCHDOG_TIMEOUT_SEC so a missing broker cannot trip
 // the task watchdog.
 #ifndef CONFIG_MQTT_SOCKET_TIMEOUT_SEC
-#define CONFIG_MQTT_SOCKET_TIMEOUT_SEC  2
+#define CONFIG_MQTT_SOCKET_TIMEOUT_SEC  3
+#endif
+
+// MQTT keepalive advertised to the broker. It used to be 10 s, which left the
+// broker only 15 s of grace: a single blocked publish (socket timeout 3 s) plus
+// a slow Wi-Fi retransmission was enough to be declared dead. The broker then
+// logs "has exceeded timeout, disconnecting" even though the link is fine.
+#ifndef CONFIG_MQTT_KEEPALIVE_SEC
+#define CONFIG_MQTT_KEEPALIVE_SEC   30
 #endif
 
 #ifndef CONFIG_MQTT_BASE_TOPIC
@@ -79,7 +90,9 @@
 #define AGGREGATION_INTERVAL_MS     250     // Flush aggregated report every 250ms (responsive forwarding)
 #define STALE_READING_TIMEOUT_MS    8000    // Drop/flag anchor readings older than 8 seconds (allows ~2 missed 3s beacons)
 #define WIFI_RETRY_INTERVAL_MS      15000   // Allow an association and DHCP attempt to finish
+#define WIFI_RETRY_MAX_MS           60000   // Backoff ceiling while the AP is unreachable
 #define MQTT_RETRY_INTERVAL_MS      3000    // Non-blocking MQTT reconnect retry
+#define MQTT_RETRY_MAX_MS           30000   // Backoff ceiling while the broker is unreachable
 #define WATCHDOG_TIMEOUT_SEC        15      // Hardware Task Watchdog timeout
 #define QUEUE_CAPACITY              32      // Queue size for incoming RSSI packets
 
@@ -121,7 +134,7 @@ static QueueHandle_t      rssiPacketQueue = nullptr;
 static constexpr size_t MAX_TRACKED_TAGS = 16;
 static AggregatorState aggregators[MAX_TRACKED_TAGS];
 static uint32_t           localSeqNumber = 0;
-static volatile uint32_t  lastScanActivityTime = 0;
+static std::atomic<uint32_t> lastScanActivityTime{0};
 static uint32_t           lastWiFiRetryTime = 0;
 static uint32_t           lastMqttRetryTime = 0;
 static uint32_t           lastStatusTelemetryTime = 0;
@@ -129,6 +142,153 @@ static uint32_t           lastStatusTelemetryTime = 0;
 static volatile uint32_t  totalEspNowPacketsReceived = 0;
 static volatile uint32_t  totalEspNowCrcErrors = 0;
 static uint32_t           totalMqttPublishes = 0;
+static uint32_t           totalMqttDrops = 0;
+static uint32_t           totalWifiDrops = 0;
+
+// Reconnect backoff state: doubles on every failure, resets on success.
+static uint32_t           wifiRetryIntervalMs = WIFI_RETRY_INTERVAL_MS;
+static uint32_t           mqttRetryIntervalMs = MQTT_RETRY_INTERVAL_MS;
+static bool               mqttWasConnected = false;
+
+// Wi-Fi TX power. Lowered automatically when the previous boot ended in a
+// brownout (see logBootDiagnostics()).
+static wifi_power_t       wifiTxPower = WIFI_POWER_19_5dBm;
+
+// CPU clock. Driven down by the brownout ladder: at 240 MHz the digital core
+// leaves less of the USB power budget for the RF calibration burst, and that
+// burst is what trips the detector.
+static uint32_t           cpuMhz = 240;
+
+// Brownout escalation counter. RTC_NOINIT survives software, panic and watchdog
+// resets (but not a power cycle), so the board can walk down a mitigation
+// ladder on its own when the supply is marginal. A guard value keeps the first
+// boot after a reflash from trusting uninitialised RTC RAM.
+#define BROWNOUT_GUARD_MAGIC 0xB0B0C0DEu
+RTC_NOINIT_ATTR static uint32_t brownoutBootCount;
+RTC_NOINIT_ATTR static uint32_t brownoutGuard;
+
+// =============================================================================
+// BOOT DIAGNOSTICS
+// =============================================================================
+static const char* reset_reason_name(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:   return "POWERON (cold boot)";
+        case ESP_RST_EXT:       return "EXT (external pin)";
+        case ESP_RST_SW:        return "SW (esp_restart)";
+        case ESP_RST_PANIC:     return "PANIC (exception)";
+        case ESP_RST_INT_WDT:   return "INT_WDT (interrupt watchdog)";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT (task watchdog)";
+        case ESP_RST_WDT:       return "WDT (other watchdog)";
+        case ESP_RST_DEEPSLEEP: return "DEEPSLEEP wake";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT (supply collapsed)";
+        case ESP_RST_SDIO:      return "SDIO";
+        default:                return "UNKNOWN";
+    }
+}
+
+static const char* mqtt_state_name(int state) {
+    switch (state) {
+        case -4: return "connection timeout";
+        case -3: return "connection lost";
+        case -2: return "connect failed";
+        case -1: return "disconnected";
+        case  0: return "connected";
+        case  1: return "bad protocol";
+        case  2: return "bad client id";
+        case  3: return "broker unavailable";
+        case  4: return "bad credentials";
+        case  5: return "unauthorized";
+        default: return "unknown";
+    }
+}
+
+/**
+ * Report why the chip last restarted, and walk down a mitigation ladder if the
+ * supply keeps collapsing.
+ *
+ * The observed failure is a brownout at WiFi.mode(WIFI_STA): the driver's RF
+ * calibration draws its current burst before any TX-power cap can take effect,
+ * so lowering TX alone does not help. Each consecutive brownout boot therefore
+ * also drops the CPU clock and lengthens the settle delay, which reduces the
+ * baseline draw and gives the rail time to recover between spikes.
+ *
+ * The ladder is a stopgap, not a cure: a board that needs level 3 has a supply
+ * fault (cable, port, or regulator) that must be fixed.
+ */
+static void logBootDiagnostics() {
+    const esp_reset_reason_t reason = esp_reset_reason();
+    Serial.printf("[BOOT] Reset reason: %s\n", reset_reason_name(reason));
+
+    if (brownoutGuard != BROWNOUT_GUARD_MAGIC) {
+        brownoutGuard = BROWNOUT_GUARD_MAGIC;
+        brownoutBootCount = 0;
+    }
+
+    if (reason != ESP_RST_BROWNOUT) {
+        // A cold start (power-on, or the reset button / programmer) means the
+        // operator may have changed the supply, so begin at level 0 and let the
+        // detector stay armed. Any other reset (software, panic, watchdog) with
+        // a known-good level re-applies it directly: the supply has not
+        // changed, and four brownout cycles per reset would be a needless
+        // outage.
+        const bool coldStart = (reason == ESP_RST_POWERON) || (reason == ESP_RST_EXT);
+        if (coldStart || brownoutBootCount == 0) {
+            brownoutBootCount = 0;
+            return;
+        }
+        Serial.printf("[BOOT] Re-applying mitigation level %lu from the last session.\n",
+                      (unsigned long)brownoutBootCount);
+    } else if (brownoutBootCount < 255) {
+        brownoutBootCount++;
+    }
+
+    Serial.println(F("[BOOT] ****************************************************"));
+    Serial.printf("[BOOT] BROWNOUT #%lu: the 3V3 rail collapsed, typically on the\n",
+                  (unsigned long)brownoutBootCount);
+    Serial.println(F("[BOOT] Wi-Fi driver current burst. This is a power delivery"));
+    Serial.println(F("[BOOT] fault, not a firmware fault. Check:"));
+    Serial.println(F("[BOOT]   - short, thick, data-rated USB cable"));
+    Serial.println(F("[BOOT]   - a port on the machine, not a bus-powered hub"));
+    Serial.println(F("[BOOT]   - 100-470 uF + 100 nF across 3V3/GND at the module"));
+
+    if (brownoutBootCount >= 4) {
+        // Level 4 compromise, selected deliberately: the supply cannot deliver
+        // the Wi-Fi PHY init burst even at 2 dBm / 80 MHz, so instead of
+        // resetting forever the detector is turned off and the chip is allowed
+        // to run below its 2.43 V nominal threshold.
+        //
+        // This is OUT OF SPEC. An undervolted ESP32 can corrupt NVS (Wi-Fi
+        // stores PHY calibration there) or misbehave in ways that look like a
+        // firmware bug. It exists only to keep the node alive until the power
+        // path is fixed; see the checklist below.
+        CLEAR_PERI_REG_MASK(RTC_CNTL_BROWN_OUT_REG,
+                            RTC_CNTL_BROWN_OUT_ENA | RTC_CNTL_BROWN_OUT_RST_ENA);
+        wifiTxPower = WIFI_POWER_2dBm;
+        cpuMhz      = 80;
+        Serial.println(F("[BOOT] Mitigation level 4: BROWNOUT DETECTOR DISABLED."));
+        Serial.println(F("[BOOT] The chip is now running outside its voltage spec."));
+        Serial.println(F("[BOOT] This is a stopgap: fix the cable/port/regulator."));
+        delay(8000);
+    } else if (brownoutBootCount == 3) {
+        wifiTxPower = WIFI_POWER_2dBm;
+        cpuMhz      = 80;
+        Serial.println(F("[BOOT] Mitigation level 3: 2 dBm, 80 MHz CPU, 5 s settle."));
+        Serial.println(F("[BOOT] If this still resets, the supply must be replaced -"));
+        Serial.println(F("[BOOT] the firmware has no headroom left to give."));
+        delay(5000);
+    } else if (brownoutBootCount == 2) {
+        wifiTxPower = WIFI_POWER_5dBm;
+        cpuMhz      = 80;
+        Serial.println(F("[BOOT] Mitigation level 2: 5 dBm, 80 MHz CPU, 3 s settle."));
+        delay(3000);
+    } else {
+        wifiTxPower = WIFI_POWER_8_5dBm;
+        cpuMhz      = 80;
+        Serial.println(F("[BOOT] Mitigation level 1: 8.5 dBm, 80 MHz CPU, 1.5 s settle."));
+        delay(1500);
+    }
+    Serial.println(F("[BOOT] ****************************************************"));
+}
 
 // =============================================================================
 // FORWARD DECLARATIONS
@@ -347,7 +507,41 @@ void initWiFiAndEspNow() {
     Serial.println(F("[WIFI] Configuring Wi-Fi Station Mode for AP + ESP-NOW coexistence..."));
 
     WiFi.mode(WIFI_STA);
+
+    // Channel legality. The ESP-IDF default domain is
+    // {.cc="CN", .schan=1, .nchan=13, .policy=AUTO}, which already covers
+    // channel 13, so no override is needed. Calling
+    // esp_wifi_set_country_code("ID", ...) here is rejected with
+    // ESP_ERR_INVALID_ARG on this IDF build and writes the setting to NVS on
+    // every boot - undesirable on a supply that may already be sagging.
+    // Read the active domain back and warn instead of silently trusting it.
+    wifi_country_t domain = {};
+    if (esp_wifi_get_country(&domain) == ESP_OK) {
+        const int firstChannel = domain.schan;
+        const int lastChannel  = domain.schan + domain.nchan - 1;
+        Serial.printf("[WIFI] Regulatory domain %c%c, channels %d-%d, policy %d\n",
+                      domain.cc[0], domain.cc[1], firstChannel, lastChannel,
+                      static_cast<int>(domain.policy));
+        if (CONFIG_WIFI_CHANNEL < firstChannel || CONFIG_WIFI_CHANNEL > lastChannel) {
+            Serial.printf("[WIFI] WARNING: channel %d is outside the allowed %d-%d range; "
+                          "ESP-NOW will not work on it.\n",
+                          CONFIG_WIFI_CHANNEL, firstChannel, lastChannel);
+        }
+    }
+
+    // Cap TX power. Association draws the largest current burst of the session,
+    // so a board that browned out boots at 8.5 dBm instead of 19.5 dBm.
+    WiFi.setTxPower(wifiTxPower);
+
+    // Let the radio sleep between beacons. Modem sleep lowers the average
+    // draw substantially, which leaves the USB budget free for the spikes.
+    WiFi.setSleep(true);
+
     WiFi.setAutoReconnect(false);  // The connection manager schedules retries.
+
+    Serial.printf("[WIFI] Target SSID '%s' | channel %d | TX %d | CPU %lu MHz\n",
+                  CONFIG_WIFI_SSID, CONFIG_WIFI_CHANNEL,
+                  static_cast<int>(wifiTxPower), (unsigned long)getCpuFrequencyMhz());
 
     uint8_t mac[6];
     WiFi.macAddress(mac);
@@ -386,9 +580,13 @@ struct BuzzRequest {
 };
 static BuzzRequest pendingBuzz;
 static char lastBuzzId[24];
+enum class BuzzStatus { Idle, Running, Delivered, Failed };
+static std::atomic<BuzzStatus> buzzStatus{BuzzStatus::Idle};
+static TaskHandle_t buzzTask = nullptr;
 
 static void receiveBuzz(char* topic, uint8_t* payload, unsigned int length) {
-    if (strcmp(topic, "tracker/command/buzz") != 0 || pendingBuzz.id[0]) return;
+    if (strcmp(topic, "tracker/command/buzz") != 0 || !buzzTask ||
+        buzzStatus.load() != BuzzStatus::Idle) return;
     StaticJsonDocument<256> message;
     if (deserializeJson(message, payload, length)) return;
     const char* id = message["request_id"] | "";
@@ -400,16 +598,17 @@ static void receiveBuzz(char* topic, uint8_t* payload, unsigned int length) {
     strcpy(pendingBuzz.id, id);
     strcpy(pendingBuzz.tag, tag);
     pendingBuzz.duration_ms = duration;
+    buzzStatus.store(BuzzStatus::Running);
+    xTaskNotifyGive(buzzTask);
 }
 
-static void processBuzz() {
-    if (!pendingBuzz.id[0]) return;
+static bool deliverBuzz(const BuzzRequest& request) {
     NimBLEAddress address;
     bool found = false;
     {
         std::lock_guard<std::mutex> guard(localAddressesMutex);
         for (const auto& item : localAddresses) {
-            if (strcmp(item.id, pendingBuzz.tag) == 0 && millis() - item.seen_ms <= 15000) {
+            if (strcmp(item.id, request.tag) == 0 && millis() - item.seen_ms <= 15000) {
                 address = item.address;
                 found = true;
                 break;
@@ -418,33 +617,66 @@ static void processBuzz() {
     }
 
     bool delivered = false;
+    Serial.printf("[BUZZ] %s for %s\n", request.id, request.tag);
     if (found) {
+        Serial.printf("[BUZZ] Connecting to %s (address type %u)\n",
+                      address.toString().c_str(), address.getType());
         pBLEScan->stop();
         auto* client = NimBLEDevice::createClient();
         if (client) {
-            client->setConnectTimeout(5000);
-            if (client->connect(address, true, false, false)) {
+            // Each attempt spans a 3-second tag advertisement. Retry only the connection.
+            client->setConnectTimeout(4500);
+            bool connected = client->connect(address, true, false, false);
+            if (!connected) {
+                Serial.printf("[BUZZ] Retrying BLE connection after rc=%d\n", client->getLastError());
+                connected = client->connect(address, true, false, false);
+            }
+            if (connected) {
                 auto* service = client->getService(NimBLEUUID(uint16_t(0xFD20)));
                 auto* characteristic = service ? service->getCharacteristic(NimBLEUUID(uint16_t(0xFD21))) : nullptr;
                 if (characteristic && characteristic->canWrite()) {
-                    uint8_t bytes[] = {2, uint8_t((pendingBuzz.duration_ms + 999) / 1000), 4};
+                    uint8_t bytes[] = {2, uint8_t((request.duration_ms + 999) / 1000), 4};
                     delivered = characteristic->writeValue(bytes, sizeof(bytes), true);
+                    Serial.printf("[BUZZ] BLE write %s\n", delivered ? "acknowledged" : "failed");
+                } else {
+                    Serial.printf("[BUZZ] Alert %s unavailable\n", service ? "characteristic" : "service");
                 }
+            } else {
+                Serial.printf("[BUZZ] BLE connection failed, rc=%d\n", client->getLastError());
             }
             NimBLEDevice::deleteClient(client);
+        } else {
+            Serial.println(F("[BUZZ] Could not allocate a BLE client"));
         }
         restartBLEScan();
+    } else {
+        Serial.println(F("[BUZZ] Tag has no recent local advertisement"));
     }
+    return delivered;
+}
 
+static void runBuzzTask(void*) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        const bool delivered = deliverBuzz(pendingBuzz);
+        buzzStatus.store(delivered ? BuzzStatus::Delivered : BuzzStatus::Failed);
+    }
+}
+
+static void publishBuzzResult() {
+    const auto status = buzzStatus.load();
+    if ((status != BuzzStatus::Delivered && status != BuzzStatus::Failed) ||
+        !mqttClient.connected()) return;
     StaticJsonDocument<192> result;
     result["request_id"] = pendingBuzz.id;
     result["tag_id"] = pendingBuzz.tag;
-    result["status"] = delivered ? "delivered" : "failed";
+    result["status"] = status == BuzzStatus::Delivered ? "delivered" : "failed";
     char output[192];
     serializeJson(result, output, sizeof(output));
-    mqttClient.publish("tracker/command/buzz/result", output);
-    strcpy(lastBuzzId, pendingBuzz.id);
-    pendingBuzz = {};
+    if (mqttClient.publish("tracker/command/buzz/result", output)) {
+        strcpy(lastBuzzId, pendingBuzz.id);
+        buzzStatus.store(BuzzStatus::Idle);
+    }
 }
 
 void initMQTT() {
@@ -454,9 +686,10 @@ void initMQTT() {
     // Default PubSubClient socket timeout is 15s, which is >= the task
     // watchdog timeout. Bound it so an unreachable broker cannot reset the board.
     mqttClient.setSocketTimeout(CONFIG_MQTT_SOCKET_TIMEOUT_SEC);
-    mqttClient.setKeepAlive(10);
-    Serial.printf("[MQTT] Configured for broker: %s:%d (socket timeout %ds)\n",
-                  CONFIG_MQTT_BROKER, CONFIG_MQTT_PORT, CONFIG_MQTT_SOCKET_TIMEOUT_SEC);
+    mqttClient.setKeepAlive(CONFIG_MQTT_KEEPALIVE_SEC);
+    Serial.printf("[MQTT] Broker %s:%d | keepalive %ds | socket timeout %ds\n",
+                  CONFIG_MQTT_BROKER, CONFIG_MQTT_PORT,
+                  CONFIG_MQTT_KEEPALIVE_SEC, CONFIG_MQTT_SOCKET_TIMEOUT_SEC);
 }
 
 // =============================================================================
@@ -503,14 +736,41 @@ void maintainNetworkConnections() {
 
     // 1. Maintain Wi-Fi Connection
     static int lastKnownChannel = -1;
+    static bool wifiWasConnected = false;
+
     if (WiFi.status() != WL_CONNECTED) {
-        lastKnownChannel = -1;
-        if (now - lastWiFiRetryTime > WIFI_RETRY_INTERVAL_MS) {
+        if (wifiWasConnected) {
+            // Link dropped after a live association. Close the MQTT socket now
+            // so the broker sees a clean disconnect instead of waiting for the
+            // keepalive to expire, and so PubSubClient never reuses a dead
+            // socket on the next connect().
+            wifiWasConnected = false;
+            lastKnownChannel = -1;
+            totalWifiDrops++;
+            if (mqttClient.connected()) mqttClient.disconnect();
+            mqttWasConnected = false;
+            mqttRetryIntervalMs = MQTT_RETRY_INTERVAL_MS;
+            Serial.printf("[WIFI] Link lost (drop #%lu); MQTT socket closed.\n",
+                          (unsigned long)totalWifiDrops);
+        }
+
+        if (now - lastWiFiRetryTime >= wifiRetryIntervalMs) {
             lastWiFiRetryTime = now;
-            Serial.println(F("[WIFI] Reconnecting to Wi-Fi AP..."));
+            Serial.printf("[WIFI] Connecting to '%s' (next retry in %lu ms)...\n",
+                          CONFIG_WIFI_SSID, (unsigned long)wifiRetryIntervalMs);
             WiFi.begin(CONFIG_WIFI_SSID, CONFIG_WIFI_PASSWORD);
+            // Every attempt re-runs radio calibration and draws a current
+            // burst, so back off instead of re-associating every few seconds.
+            wifiRetryIntervalMs = (wifiRetryIntervalMs >= WIFI_RETRY_MAX_MS / 2)
+                                      ? WIFI_RETRY_MAX_MS
+                                      : wifiRetryIntervalMs * 2;
         }
     } else {
+        if (!wifiWasConnected) {
+            wifiWasConnected = true;
+            wifiRetryIntervalMs = WIFI_RETRY_INTERVAL_MS;
+        }
+
         // Log channel when first connected or changed
         int currentChannel = WiFi.channel();
         if (currentChannel != lastKnownChannel) {
@@ -530,8 +790,19 @@ void maintainNetworkConnections() {
 
         // 2. Maintain MQTT Connection
         if (!mqttClient.connected()) {
-            if (now - lastMqttRetryTime > MQTT_RETRY_INTERVAL_MS) {
-                Serial.printf("[MQTT] Connecting to broker %s:%d...\n", CONFIG_MQTT_BROKER, CONFIG_MQTT_PORT);
+            if (mqttWasConnected) {
+                // PubSubClient has no disconnect callback: an unexpected drop is
+                // only visible as connected() going false between loop() calls.
+                totalMqttDrops++;
+                const int rc = mqttClient.state();
+                Serial.printf("[MQTT] Connection lost (rc=%d %s). Drops: %lu\n",
+                              rc, mqtt_state_name(rc), (unsigned long)totalMqttDrops);
+                mqttWasConnected = false;
+            }
+
+            if (now - lastMqttRetryTime >= mqttRetryIntervalMs) {
+                Serial.printf("[MQTT] Connecting to broker %s:%d...\n",
+                              CONFIG_MQTT_BROKER, CONFIG_MQTT_PORT);
 
                 bool connected = false;
                 if (strlen(CONFIG_MQTT_USER) > 0) {
@@ -542,13 +813,22 @@ void maintainNetworkConnections() {
                 lastMqttRetryTime = millis();
 
                 if (connected) {
+                    mqttRetryIntervalMs = MQTT_RETRY_INTERVAL_MS;
+                    mqttWasConnected = true;
                     mqttClient.subscribe("tracker/command/buzz", 1);
-                    Serial.println(F("[MQTT] Broker connection established!"));
+                    Serial.printf("[MQTT] Connected (client %s, keepalive %ds)\n",
+                                  CONFIG_MQTT_CLIENT_ID, CONFIG_MQTT_KEEPALIVE_SEC);
                 } else {
-                    Serial.printf("[MQTT] Connection failed, rc=%d. Will retry.\n", mqttClient.state());
+                    const int rc = mqttClient.state();
+                    Serial.printf("[MQTT] Connect failed rc=%d (%s); retry in %lu ms\n",
+                                  rc, mqtt_state_name(rc), (unsigned long)mqttRetryIntervalMs);
+                    mqttRetryIntervalMs = (mqttRetryIntervalMs >= MQTT_RETRY_MAX_MS / 2)
+                                              ? MQTT_RETRY_MAX_MS
+                                              : mqttRetryIntervalMs * 2;
                 }
             }
         } else {
+            mqttWasConnected = true;
             mqttClient.loop();
         }
     }
@@ -677,6 +957,10 @@ void publishAggregatedJson(AggregatorState& aggregator) {
     snprintf(topic, sizeof(topic), "%s/%s/rssi", CONFIG_MQTT_BASE_TOPIC, tagStr);
 
     if (mqttClient.connected()) {
+        // Service the keepalive and any pending inbound traffic before each
+        // publish: at 4 Hz a blocked socket could otherwise starve loop() and
+        // make the broker declare the client dead.
+        mqttClient.loop();
         if (mqttClient.publish(topic, (const uint8_t*)jsonBuffer, len, false)) {
             totalMqttPublishes++;
             Serial.printf("[MQTT PUB][%s] %s\n", topic, jsonBuffer);
@@ -702,6 +986,22 @@ void setup() {
     Serial.println(F("  Role: Main Anchor (Anchor 1) + Aggregator + Gateway"));
     Serial.println(F("=================================================="));
 
+    // Name the previous reset cause before anything else can fail. A brownout
+    // presents as an "MQTT timeout" at the broker, so this is the only place
+    // the real fault is visible. Also selects the mitigation level.
+    logBootDiagnostics();
+
+    // Apply the ladder's CPU clock before any radio starts: the RF calibration
+    // burst draws from the same 3V3 budget as the core.
+    if (getCpuFrequencyMhz() != cpuMhz) {
+        if (setCpuFrequencyMhz(cpuMhz)) {
+            Serial.printf("[BOOT] CPU clock set to %lu MHz\n", (unsigned long)cpuMhz);
+        } else {
+            Serial.printf("[BOOT] Could not set CPU clock to %lu MHz\n",
+                          (unsigned long)cpuMhz);
+        }
+    }
+
     // Initialize Target Filters
     mac_to_string(TARGET_MAC_RAW, TARGET_MAC_STR, sizeof(TARGET_MAC_STR));
     if (TARGET_SERVICE_UUID_STR != nullptr && strlen(TARGET_SERVICE_UUID_STR) > 0) {
@@ -725,6 +1025,9 @@ void setup() {
     initWiFiAndEspNow();
     initMQTT();
     initBLEScan();
+    if (xTaskCreate(runBuzzTask, "ble-alert", 4096, nullptr, 1, &buzzTask) != pdPASS) {
+        Serial.println(F("[ERROR] Could not start BLE alert task"));
+    }
 
     Serial.println(F("[SYSTEM] Main Anchor fully operational."));
 }
@@ -738,7 +1041,7 @@ void loop() {
 
     // 2. Maintain Non-blocking Wi-Fi & MQTT connections
     maintainNetworkConnections();
-    processBuzz();
+    publishBuzzResult();
 
     // 3. Process queued RSSI packets (from Anchor 1 local BLE & Anchor 2/3 ESP-NOW)
     processIncomingPackets();
@@ -747,8 +1050,9 @@ void loop() {
     checkAndFlushAggregatedData();
 
     // 5. BLE Scan Stall Detection & Recovery
+    const uint32_t lastScan = lastScanActivityTime.load();
     uint32_t now = millis();
-    if (now - lastScanActivityTime > BLE_SCAN_STALL_TIMEOUT_MS) {
+    if (buzzStatus.load() != BuzzStatus::Running && now - lastScan > BLE_SCAN_STALL_TIMEOUT_MS) {
         Serial.println(F("[WARN] BLE scan inactivity detected. Restarting BLE scanner..."));
         restartBLEScan();
     }
@@ -756,8 +1060,13 @@ void loop() {
     // 6. Periodic Status Telemetry
     if (now - lastStatusTelemetryTime > 10000) {
         lastStatusTelemetryTime = now;
-        Serial.printf("[STATUS] Up: %lu s | ESP-NOW Recv: %lu | CRC Err: %lu | MQTT Pubs: %lu | Heap: %lu B\n",
+        Serial.printf("[STATUS] Up: %lu s | Wi-Fi: %d (%ld dBm) | MQTT: %s | Drops w/m: %lu/%lu | ESP-NOW: %lu/%lu CRC | Pubs: %lu | Heap: %lu B\n",
                       (unsigned long)(now / 1000),
+                      static_cast<int>(WiFi.status()),
+                      static_cast<long>(WiFi.RSSI()),
+                      mqttClient.connected() ? "up" : "DOWN",
+                      (unsigned long)totalWifiDrops,
+                      (unsigned long)totalMqttDrops,
                       (unsigned long)totalEspNowPacketsReceived,
                       (unsigned long)totalEspNowCrcErrors,
                       (unsigned long)totalMqttPublishes,

@@ -13,6 +13,7 @@
 
 #include <Arduino.h>
 #include <bluefruit.h>
+#include <nrf_gpio.h>
 #include "config.h"
 #include "buzzer_led.h"
 #include "battery.h"
@@ -30,7 +31,7 @@ static void print_boot_banner(void) {
     LOG_PRINTLN("    nRF52840 ULTRA-LOW-POWER ASSET TRACKING TAG        ");
     LOG_PRINTLN("              FIRMWARE VERSION: " FIRMWARE_VERSION);
     LOG_PRINTLN("=======================================================");
-    LOG_PRINTF(" Device Name      : %s\r\n", DEVICE_NAME);
+    LOG_PRINTF(" Device Name      : " DEVICE_NAME_PREFIX "%u\r\n", (unsigned)BEACON_MINOR);
     LOG_PRINTF(" Target Platform  : Nordic nRF52840 (ARM Cortex-M4F @ 64MHz)\r\n");
     LOG_PRINTF(" BLE Advertising  : %u ms interval\r\n", BLE_ADV_INTERVAL_MS);
     LOG_PRINTF(" Primary Channels : 37, 38, 39 (Standard BLE Advert Channels)\r\n");
@@ -105,6 +106,21 @@ static void handle_serial_commands(void) {
                        (unsigned long)NRF_POWER->DCDCEN0, dcdc0_en ? "YES" : "NO");
 #endif
             LOG_PRINTF(" - Alert State Active : %s\r\n", buzzer_led_is_active() ? "YES" : "NO");
+            const uint32_t buzzer_pin = g_ADigitalPinMap[PIN_ALERT_BUZZER];
+            uint32_t pin_index = buzzer_pin;
+            NRF_GPIO_Type* const gpio_port = nrf_gpio_pin_port_decode(&pin_index);
+            const uint32_t pin_config = gpio_port->PIN_CNF[pin_index];
+            // Connect the input buffer briefly to sample the pad without changing its drive.
+            gpio_port->PIN_CNF[pin_index] = pin_config & ~GPIO_PIN_CNF_INPUT_Msk;
+            delayMicroseconds(2);
+            const bool pad_high = nrf_gpio_pin_read(buzzer_pin);
+            gpio_port->PIN_CNF[pin_index] = pin_config;
+            LOG_PRINTF(" - Buzzer P%lu.%02lu    : mode=%s, output latch=%s, pad=%s, active=%s\r\n",
+                       (unsigned long)(buzzer_pin / 32), (unsigned long)(buzzer_pin % 32),
+                       (pin_config & GPIO_PIN_CNF_DIR_Msk) ? "OUTPUT" : "INPUT",
+                       nrf_gpio_pin_out_read(buzzer_pin) ? "HIGH" : "LOW",
+                       pad_high ? "HIGH" : "LOW",
+                       BUZZER_ACTIVE_LEVEL == HIGH ? "HIGH" : "LOW");
             LOG_PRINTF(" - BLE Connected      : %s\r\n", ble_beacon_is_connected() ? "YES" : "NO");
             LOG_PRINTF(" - Estimated TX Bursts: %lu\r\n", ble_beacon_get_tx_count());
             break;
@@ -128,8 +144,9 @@ static void handle_serial_commands(void) {
 }
 
 void setup() {
-    // 1. Initialize Serial Port
     Serial.begin(SERIAL_BAUD_RATE);
+    // Set both alert outputs inactive before waiting for USB serial.
+    buzzer_led_init();
     // Allow USB serial time to enumerate when a cable is powering VBUS.
     const uint32_t serial_start_ms = millis();
     while ((NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) &&
@@ -140,8 +157,7 @@ void setup() {
     // 2. Display startup banner
     print_boot_banner();
 
-    // 3. Initialize Alert Hardware (LED & Active Buzzer)
-    buzzer_led_init();
+    // 3. Check the LED while keeping the buzzer idle.
     buzzer_led_self_test();
 
     // 4. Initialize Battery Monitoring
