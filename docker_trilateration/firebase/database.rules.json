@@ -29,6 +29,12 @@
     },
     "room": {
       ".read": "auth != null && root.child('members').child(auth.uid).val() === true",
+      "calibration_requests": {
+        "$request": {
+          ".write": "auth != null && root.child('members').child(auth.uid).val() === true && !data.exists() && !root.child('room/calibration_results').child($request).exists() && !root.child('room/completed_captures').child($request).exists() && root.child('room/calibration_job/key').val() !== $request && newData.exists()",
+          ".validate": "$request.matches(/^[-_A-Za-z0-9]{20}$/) && newData.hasChildren(['action','created_at']) && newData.child('created_at').isNumber() && newData.child('created_at').val() >= now - 30000 && newData.child('created_at').val() <= now + 5000 && (newData.child('action').val() === 'capture' || newData.child('action').val() === 'fit' || newData.child('action').val() === 'activate')"
+        }
+      },
       "requests": {
         "$request": {
           ".write": "auth != null && root.child('members').child(auth.uid).val() === true && !data.exists() && !root.child('room/results').child($request).exists() && newData.exists()",

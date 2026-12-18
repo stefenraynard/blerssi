@@ -6,6 +6,7 @@ import math
 import statistics
 import threading
 import time
+from uuid import uuid4
 
 from ..config.settings import AnchorConfig
 from ..solvers.trilateration import solve_trilateration
@@ -14,6 +15,8 @@ IDS = ("anchor_1", "anchor_2", "anchor_3")
 CAPTURE_MIN_SECONDS = 30
 CAPTURE_MAX_SECONDS = 80  # Leave time for tracker polling and the app's 100-second timeout.
 CAPTURE_MIN_SAMPLES = 5
+# Allow a restarted worker to recover a claimed request after its capture window.
+JOB_LEASE_SECONDS = CAPTURE_MAX_SECONDS + 25
 log = logging.getLogger("calibration")
 
 
@@ -61,6 +64,10 @@ class RoomCalibration:
         self.active = None
         self.capture = None
         self.published_devices = None
+        self.worker_id = uuid4().hex
+        self.recent_captures = {}
+        self.next_result_check = 0
+        self.progress_node = "progress"
 
     def observe(self, measurement):
         if self.room is None or measurement.anchor_id not in IDS:
@@ -108,6 +115,8 @@ class RoomCalibration:
                 self.active = (active, profile, {aid: AnchorConfig(**profile["anchors"][aid]) for aid in anchors})
 
         now = time.time()
+        if self.recent_captures and now >= self.next_result_check:
+            self._repair_capture_results(now)
         with self.lock:
             devices = {tag: {aid: int(rows[-1][0] * 1000) for aid, rows in data.items()
                              if now - rows[-1][0] <= 15} for tag, data in self.samples.items()}
@@ -116,15 +125,21 @@ class RoomCalibration:
             self.room.update({"devices": devices or None})
             self.published_devices = devices
 
-        # One capture at a time. Requests and their results are persisted by ID.
+        # One owned capture at a time. A legacy worker only reads room/requests.
         if self.capture:
             self._advance_capture(now)
             return
-        requests = self.room.child("requests").order_by_key().limit_to_first(10).get() or {}
-        for key, request in requests.items():
-            if self.room.child(f"results/{key}").get() is not None:
-                self.room.child(f"requests/{key}").delete()
-                continue
+        job = self.room.child("calibration_job").get()
+        if job and job["expires_at"] > now:
+            return
+        if not job and not any(self.room.child(queue).order_by_key().limit_to_first(1).get()
+                               for queue in ("calibration_requests", "requests")):
+            return
+        job = self._claim_request(time.time())
+        if job:
+            key, request = job["key"], job["request"]
+            self.progress_node = "calibration_progress" if job.get("protected") else "progress"
+            now = time.time()
             try:
                 if abs(now - float(request["created_at"]) / 1000) > 120:
                     raise ValueError("Request expired. Try again.")
@@ -133,10 +148,78 @@ class RoomCalibration:
                 result = {"status": "error", "message": str(error)}
             if result is not None:
                 self._finish(key, result)
-            return
+
+    def _claim_request(self, now):
+        def claim(state):
+            if not state:
+                return state
+            job = state.get("calibration_job")
+            if job:
+                if job["expires_at"] > now:
+                    return state
+                key, request = job["key"], job["request"]
+                protected = job.get("protected", False)
+            else:
+                protected = bool(state.get("calibration_requests"))
+                queue = "calibration_requests" if protected else "requests"
+                requests = state.get(queue) or {}
+                if not requests:
+                    return state
+                key = min(requests)
+                request = requests.pop(key)
+                if not requests:
+                    state.pop(queue, None)
+                result_node = "calibration_results" if protected else "results"
+                if key in state.get(result_node, {}) or key in state.get("completed_captures", {}):
+                    return state
+            state["calibration_job"] = {
+                "key": key, "request": request, "owner": self.worker_id,
+                "expires_at": now + JOB_LEASE_SECONDS, "protected": protected,
+            }
+            return state
+
+        state = self.room.transaction(claim) or {}
+        job = state.get("calibration_job")
+        return job if job and job["owner"] == self.worker_id else None
 
     def _finish(self, key, result, updates=None):
-        self.room.update({f"results/{key}": result, f"requests/{key}": None, **(updates or {})})
+        completed_capture = result.get("status") == "done" and "rssis" in result
+
+        def finish(state):
+            state = state or {}
+            job = state.get("calibration_job") or {}
+            if job.get("owner") != self.worker_id or job.get("key") != key:
+                return state
+            state.pop("calibration_job")
+            result_node = "calibration_results" if job.get("protected") else "results"
+            changes = {f"{result_node}/{key}": result, **(updates or {})}
+            if completed_capture:
+                changes[f"completed_captures/{key}"] = result
+            for path, value in changes.items():
+                parent, _, name = path.rpartition("/")
+                node = state.setdefault(parent, {}) if parent else state
+                if value is None:
+                    node.pop(name, None)
+                else:
+                    node[name] = value
+            return state
+
+        state = self.room.transaction(finish)
+        if completed_capture and (state or {}).get("results", {}).get(key) == result:
+            self.recent_captures[key] = (time.time() + JOB_LEASE_SECONDS, result)
+
+    def _repair_capture_results(self, now):
+        # A legacy worker may have read the request before it was claimed.
+        # Restore its late timeout from the protected copy for existing clients.
+        self.next_result_check = now + 5
+        for key, (expires_at, saved) in list(self.recent_captures.items()):
+            if now >= expires_at:
+                del self.recent_captures[key]
+                continue
+            ref = self.room.child(f"results/{key}")
+            current = ref.get()
+            if current and current.get("status") == "error":
+                ref.transaction(lambda value: saved if value == current else value)
 
     def _request(self, key, request, now):
         action = request["action"]
@@ -182,9 +265,11 @@ class RoomCalibration:
             c.isascii() and (c.isalnum() or c in "-_") for c in key
         ):
             raise ValueError("Invalid point ID.")
-        point = self.room.child(f"results/{key}").get()
+        point = self.room.child(f"completed_captures/{key}").get()
+        if point is None:
+            point = self.room.child(f"results/{key}").get()
         if not point or point.get("status") != "done" or "rssis" not in point:
-            raise ValueError("Wait until every calibration point is complete.")
+            raise ValueError("A selected calibration point has no saved readings. Capture that position again.")
         return point
 
     def _advance_capture(self, now):
@@ -196,9 +281,9 @@ class RoomCalibration:
             samples = {aid: [r for t, r in tag.get(aid, ()) if start <= t <= cutoff] for aid in IDS}
         counts = {aid: len(readings) for aid, readings in samples.items()}
         enough_samples = min(counts.values()) >= CAPTURE_MIN_SAMPLES
-        updates = {f"progress/{key}": None}
+        updates = {f"{self.progress_node}/{key}": None}
         if now < start + CAPTURE_MIN_SECONDS or (not enough_samples and now < end + 1):
-            self.room.child(f"progress/{key}").set({
+            self.room.child(f"{self.progress_node}/{key}").set({
                 "status": "collecting", "counts": counts,
                 "remaining": max(0, math.ceil(end - now)),
             })

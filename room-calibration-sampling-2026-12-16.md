@@ -1,14 +1,14 @@
 # Trible room calibration and sampling
 
-Firebase Realtime Database export on 16 December 2026. Both sets used BLE tag `ibeacon-0001-002A` and three ESP32 anchors. Room coordinates are in metres.
+Firebase Realtime Database exports on 16 and 18 December 2026. All sets used BLE tag `ibeacon-0001-002A` and three ESP32 anchors. Room coordinates are in metres.
 
 The calibration service takes the median RSSI in dBm for each anchor at each recorded tag position. It requires at least five readings per anchor and uses a 30–80 second capture window in the current implementation. The saved records contain medians and sample counts. Individual packet RSSI values, exact capture durations, and antenna orientations are unavailable from these records.
 
-The model fits each anchor independently using `RSSI(d) = RSSI at 1 m − 10n × log10(d / 1 m)`, where `d` is the planar anchor-to-tag distance and `n` is the path-loss exponent. The implementation floors `d` at 0.10 m for the fit. The saved medians reproduced the reference RSSI and path-loss exponent in both profiles.
+The model fits each anchor independently using `RSSI(d) = RSSI at 1 m − 10n × log10(d / 1 m)`, where `d` is the planar anchor-to-tag distance and `n` is the path-loss exponent. The implementation floors `d` at 0.10 m for the fit. The documented medians reproduced the reference RSSI and path-loss exponent in each profile.
 
-## 3.00 × 4.00 m room (active)
+## 3.00 × 4.00 m room (active on 16 December 2026)
 
-Profile `-P8UgL-3nAZ2tlT0VoeR`, fit request dated 10/12/2026 (WIB). Firebase returned this version from `room/active`.
+Profile `-P8UgL-3nAZ2tlT0VoeR`, fit request dated 10/12/2026 (WIB). Firebase returned this version from `room/active` on 16 December.
 
 | Anchor | (x, y) in m | Fitted reference RSSI at 1 m (dBm) | Path-loss exponent |
 | --- | --- | ---: | ---: |
@@ -38,7 +38,7 @@ The estimated x-coordinate was outside the configured room boundary.
 
 ## 3.33 × 3.85 m room (newer saved calibration)
 
-Profile `-P8zKFZYg8Fmpp7X5vLT`, fit request dated 16/12/2026 (WIB). Firebase currently points to the 3.00 × 4.00 m profile.
+Profile `-P8zKFZYg8Fmpp7X5vLT`, fit request dated 16/12/2026 (WIB). Firebase pointed to the 3.00 × 4.00 m profile at the time of this export.
 
 | Anchor | (x, y) in m | Fitted reference RSSI at 1 m (dBm) | Path-loss exponent |
 | --- | --- | ---: | ---: |
@@ -70,6 +70,37 @@ The fit used 15 captures at 14 distinct positions. Anchors 1, 2, and 3 contribut
 At the held-out validation point (1.35, 2.50) m, the solver estimated (2.00, 1.22) m, giving a **1.440 m** position error. Firebase validation record `-P8zKHAckxFw3hbWIS73`.
 Captures 10 and 11 are two measurements made at the same position.
 
+## 6.00 × 8.00 m room (active on 18 December 2026)
+
+Profile `-P96NIHs-Gj4nNH4zJkD`, fitted on 18 December 2026 at 11:20:24 WIB. Firebase returned this version from `room/active`. The active profile uses the anchor coordinates below.
+
+| Anchor | (x, y) in m | Fitted reference RSSI at 1 m (dBm) | Path-loss exponent |
+| --- | --- | ---: | ---: |
+| 1 | (1.00, 5.80) | -53.80 | 2.211 |
+| 2 | (1.00, 1.45) | -52.44 | 2.407 |
+| 3 | (4.90, 1.60) | -55.30 | 2.347 |
+
+The fit used 11 captures at 10 distinct positions. Anchors 1, 2, and 3 contributed 56, 102, and 117 readings, respectively.
+
+| Capture | Tag (x, y) in m | A1 median (dBm) | A2 median (dBm) | A3 median (dBm) | A1 count | A2 count | A3 count |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | (1.00, 5.80) | -37.0 | -62.0 | -73.0 | 5 | 5 | 8 |
+| 2 | (1.00, 4.80) | -48.0 | -54.0 | -75.0 | 5 | 9 | 9 |
+| 3 | (2.00, 5.80) | -49.0 | -66.0 | -69.0 | 5 | 12 | 15 |
+| 4 | (1.00, 1.45) | -71.0 | -28.0 | -63.0 | 5 | 9 | 15 |
+| 5 | (1.00, 2.45) | -59.0 | -46.0 | -73.0 | 5 | 8 | 9 |
+| 6 | (2.00, 1.45) | -65.0 | -60.0 | -63.5 | 5 | 13 | 12 |
+| 7 | (4.90, 1.60) | -76.0 | -71.0 | -31.0 | 5 | 11 | 12 |
+| 8 | (4.90, 1.60) | -72.0 | -78.0 | -29.0 | 5 | 5 | 9 |
+| 9 | (3.90, 1.60) | -73.0 | -67.0 | -66.0 | 6 | 5 | 8 |
+| 10 | (4.90, 2.60) | -71.0 | -68.0 | -55.5 | 5 | 17 | 10 |
+| 11 | (3.00, 4.00) | -63.0 | -63.0 | -64.5 | 5 | 8 | 10 |
+| Validation | (3.00, 1.51) | -69.0 | -61.0 | -63.0 | 6 | 5 | 13 |
+
+At the held-out validation point (3.00, 1.51) m, the solver estimated (3.02, 1.30) m, giving a **0.206 m** position error. Firebase validation record `-P96NTmAPbGCa-W1ZB_P`.
+
+Captures 7 and 8 were taken at the same position. Two saved captures existed at (3.00, 4.00) m. The fit reproduces the stored coefficients using the later capture `-P96N28EQiaKXxGQuoJN`, shown as capture 11.
+
 Each profile has one saved held-out check. The reported errors describe those specific points. An overall room accuracy estimate would require additional validation positions.
 
-Firebase source paths are `room/active`, `room/profiles`, `room/checks`, and `room/results`. Sampling and fit logic is in `docker_trilateration/cloud/room_calibration.py`.
+Firebase source paths are `room/active`, `room/profiles`, `room/checks`, `room/results`, `room/completed_captures`, and `room/calibration_results`. Sampling and fit logic is in `docker_trilateration/cloud/room_calibration.py`.

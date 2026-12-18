@@ -1,10 +1,45 @@
+from copy import deepcopy
 import math
 import time
 import unittest
 from unittest.mock import Mock
 
-from docker_trilateration.cloud.room_calibration import CAPTURE_MAX_SECONDS, IDS, RoomCalibration, fit_room, room_geometry
+from docker_trilateration.cloud.room_calibration import (
+    CAPTURE_MAX_SECONDS, IDS, JOB_LEASE_SECONDS, RoomCalibration, fit_room, room_geometry,
+)
 from docker_trilateration.models.schemas import RawRssiMeasurement
+
+
+class Reference:
+    def __init__(self, data, path=()):
+        self.data, self.path = data, path
+
+    def child(self, path):
+        return Reference(self.data, self.path + tuple(path.split("/")))
+
+    def _parent(self):
+        node = self.data
+        for part in self.path[:-1]:
+            node = node.setdefault(part, {})
+        return node
+
+    def get(self):
+        node = self.data
+        for part in self.path:
+            node = node.get(part, {})
+        return deepcopy(node) if node != {} else None
+
+    def set(self, value):
+        node = self._parent()
+        if value is None:
+            node.pop(self.path[-1], None)
+        else:
+            node[self.path[-1]] = deepcopy(value)
+
+    def transaction(self, callback):
+        value = callback(self.get())
+        self.set(value)
+        return deepcopy(value)
 
 
 class TestRoomCalibration(unittest.TestCase):
@@ -71,51 +106,79 @@ class TestRoomCalibration(unittest.TestCase):
         self.assertEqual(result["counts"], dict.fromkeys(IDS, 5))
 
     def test_draft_cannot_apply_until_validated_and_can_restore_defaults(self):
-        class Reference:
-            def __init__(self, data, path=""):
-                self.data, self.path = data, path
-
-            def child(self, path):
-                return Reference(self.data, "/".join(filter(None, (self.path, path))))
-
-            def get(self):
-                return self.data.get(self.path)
-
-            def update(self, changes):
-                for key, value in changes.items():
-                    path = self.child(key).path
-                    if value is None:
-                        self.data.pop(path, None)
-                    else:
-                        self.data[path] = value
-
-        store = {}
-        calibration = RoomCalibration(Reference(store))
+        root = Reference({})
+        room = root.child("room")
+        calibration = RoomCalibration(root)
         tag = "ibeacon-0001-002A"
         _, _, anchors = room_geometry(self.room)
         positions = ((0.5, 0.5), (2.5, 0.5), (0.5, 2.5), (2.5, 2.5))
         ids = [str(i) * 20 for i in range(4)]
         for key, (x, y) in zip(ids, positions):
-            store[f"room/results/{key}"] = {
+            room.child(f"results/{key}").set({
                 "status": "done", "room": self.room, "tag": tag, "x": x, "y": y,
                 "rssis": {aid: -70 - 25 * math.log10(math.hypot(x-a.x, y-a.y))
                           for aid, a in anchors.items()},
-            }
+            })
         now = time.time()
+        def request(key, payload, start=now):
+            room.child(f"requests/{key}").set(payload)
+            calibration._claim_request(start)
+            calibration._request(key, payload, start)
+
         draft = "d" * 20
-        calibration._request(draft, {"action": "fit", "room": self.room, "tag": tag, "points": ids}, now)
+        request(draft, {"action": "fit", "room": self.room, "tag": tag, "points": ids})
         activate = {"action": "activate", "version": draft}
         with self.assertRaisesRegex(ValueError, "held-out"):
-            calibration._request("apply", activate, now)
+            request("apply", activate)
+        calibration._finish("apply", {"status": "error"})
         key = "v" * 20
-        calibration._request(key, {"action": "capture", "room": self.room, "tag": tag,
-                                   "version": draft, "x": 1, "y": 1}, now - 32)
+        request(key, {"action": "capture", "room": self.room, "tag": tag,
+                      "version": draft, "x": 1, "y": 1}, now - 32)
         calibration.samples[tag] = {aid: [(now - 10, -70 - 25 * math.log10(
             math.hypot(1-a.x, 1-a.y)))] * 5 for aid, a in anchors.items()}
         calibration._advance_capture(now)
-        self.assertLess(store[f"room/results/{key}"]["error_m"], 0.01)
-        calibration._request("apply", activate, now)
-        self.assertEqual(store["room/active"], draft)
-        calibration._request("rollback", {"action": "activate"}, now)
-        self.assertNotIn("room/active", store)
-        self.assertEqual(store["room/previous"], draft)
+        self.assertLess(room.child(f"results/{key}").get()["error_m"], 0.01)
+        request("apply-after-check", activate)
+        self.assertEqual(room.child("active").get(), draft)
+        request("rollback", {"action": "activate"})
+        self.assertIsNone(room.child("active").get())
+        self.assertEqual(room.child("previous").get(), draft)
+
+    def test_claim_fences_expired_worker_and_fit_uses_archived_capture(self):
+        root = Reference({})
+        room = root.child("room")
+        first, second = RoomCalibration(root), RoomCalibration(root)
+        key = "x" * 20
+        request = {"action": "capture"}
+        room.child(f"requests/{key}").set(request)
+        self.assertEqual(first._claim_request(100)["request"], request)
+        self.assertIsNone(room.child("requests").get())
+        self.assertIsNone(second._claim_request(101))
+        self.assertEqual(second._claim_request(100 + JOB_LEASE_SECONDS)["request"], request)
+
+        timeout = {"status": "error", "message": "No readings"}
+        first._finish(key, timeout)
+        self.assertIsNone(room.child(f"results/{key}").get())
+        captured = {"status": "done", "rssis": dict.fromkeys(IDS, -70)}
+        second._finish(key, captured)
+        room.child(f"results/{key}").set(timeout)
+        self.assertEqual(second._point_result(key), captured)
+        second._repair_capture_results(time.time())
+        self.assertEqual(room.child(f"results/{key}").get(), captured)
+
+    def test_protected_request_ignores_a_legacy_timeout_for_the_same_id(self):
+        root = Reference({})
+        room = root.child("room")
+        worker = RoomCalibration(root)
+        key = "p" * 20
+        timeout = {"status": "error", "message": "No readings"}
+        room.child(f"results/{key}").set(timeout)
+        room.child(f"calibration_requests/{key}").set({"action": "capture"})
+        self.assertTrue(worker._claim_request(100)["protected"])
+        self.assertIsNone(room.child(f"requests/{key}").get())
+
+        captured = {"status": "done", "rssis": dict.fromkeys(IDS, -70)}
+        worker._finish(key, captured)
+        self.assertEqual(room.child(f"calibration_results/{key}").get(), captured)
+        self.assertEqual(room.child(f"results/{key}").get(), timeout)
+        self.assertEqual(worker._point_result(key), captured)
